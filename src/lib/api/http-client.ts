@@ -1,0 +1,201 @@
+import { loginResponseSchema } from '@taskflow/schemas';
+import type { LoginResponse } from '@/types/api';
+import { getXsrfToken, hasRenewableSession } from '@/lib/auth/session-hint';
+import { ApiError, parseResponse } from './validation';
+
+const XSRF_HEADER = 'X-XSRF-TOKEN';
+const DEFAULT_TIMEOUT_MS = 15_000;
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export interface RequestOptions {
+  method?: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  body?: unknown;
+  headers?: Record<string, string>;
+  /** True for endpoints callable without an authenticated session (mirrors Angular PUBLIC_REQUEST). */
+  isPublic?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+type UnauthorizedListener = () => void;
+
+class SessionCoordinator {
+  epoch = 0;
+  renewals = 0;
+  private inflightRenewal: Promise<LoginResponse> | null = null;
+  private unauthorizedListeners = new Set<UnauthorizedListener>();
+
+  bumpEpoch(): void {
+    this.epoch += 1;
+    this.inflightRenewal = null;
+  }
+
+  onUnauthorized(listener: UnauthorizedListener): () => void {
+    this.unauthorizedListeners.add(listener);
+    return () => {
+      this.unauthorizedListeners.delete(listener);
+    };
+  }
+
+  notifyUnauthorized(): void {
+    for (const listener of this.unauthorizedListeners) {
+      listener();
+    }
+  }
+
+  async renewSession(): Promise<LoginResponse> {
+    if (this.inflightRenewal) {
+      return this.inflightRenewal;
+    }
+    const startedUnder = this.epoch;
+    const promise = (async () => {
+      const raw = await executeFetch('/api/v1/auth/refresh', {
+        method: 'POST',
+        isPublic: true,
+      });
+      const parsed = parseResponse(loginResponseSchema, raw, 'POST /api/v1/auth/refresh');
+      if (this.epoch === startedUnder) {
+        this.renewals += 1;
+      }
+      return parsed;
+    })();
+    this.inflightRenewal = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.inflightRenewal === promise) {
+        this.inflightRenewal = null;
+      }
+    }
+  }
+}
+
+export const sessionCoordinator = new SessionCoordinator();
+
+async function parseResponseBody(response: Response): Promise<unknown> {
+  if (response.status === 204 || response.status === 304) return undefined;
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('application/json') || contentType.includes('+json')) {
+    return response.json().catch(() => undefined);
+  }
+  const text = await response.text().catch(() => '');
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+async function executeFetch(url: string, options: RequestOptions = {}): Promise<unknown> {
+  const method = (options.method ?? 'GET').toUpperCase();
+  const headers = new Headers(options.headers);
+  headers.set('Accept', 'application/json');
+
+  let serializedBody: string | undefined;
+  if (options.body !== undefined && options.body !== null) {
+    headers.set('Content-Type', 'application/json');
+    serializedBody = JSON.stringify(options.body);
+  }
+
+  if (MUTATING_METHODS.has(method) && !headers.has(XSRF_HEADER)) {
+    const token = getXsrfToken();
+    if (token) {
+      headers.set(XSRF_HEADER, token);
+    }
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(timer);
+      throw new ApiError(0, null, 'Request aborted');
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const response = await fetch(url, {
+      method,
+      headers,
+      body: serializedBody,
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
+
+    const data = method === 'HEAD' ? undefined : await parseResponseBody(response);
+    if (!response.ok) {
+      throw new ApiError(response.status, data);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(0, null);
+  } finally {
+    clearTimeout(timer);
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/**
+ * Performs a same-origin API request with automatic CSRF attachment and single-flight 401 session
+ * renewal + replay (mirroring Angular's authInterceptor).
+ */
+export async function apiRequest<T = unknown>(
+  url: string,
+  options: RequestOptions = {},
+): Promise<T> {
+  const sentUnder = sessionCoordinator.epoch;
+  const renewalsBefore = sessionCoordinator.renewals;
+  const sessionUnchanged = () => sessionCoordinator.epoch === sentUnder;
+
+  try {
+    return (await executeFetch(url, options)) as T;
+  } catch (err) {
+    if (
+      !(err instanceof ApiError) ||
+      err.status !== 401 ||
+      options.isPublic ||
+      !sessionUnchanged()
+    ) {
+      throw err;
+    }
+
+    if (!hasRenewableSession()) {
+      sessionCoordinator.notifyUnauthorized();
+      throw err;
+    }
+
+    if (sessionCoordinator.renewals === renewalsBefore) {
+      try {
+        await sessionCoordinator.renewSession();
+      } catch (renewalErr) {
+        if (!sessionUnchanged()) throw err;
+        if (renewalErr instanceof ApiError && renewalErr.status === 401) {
+          sessionCoordinator.notifyUnauthorized();
+          throw err;
+        }
+        throw renewalErr;
+      }
+    }
+
+    if (!sessionUnchanged()) {
+      throw err;
+    }
+
+    // Replay once; executeFetch re-reads the freshest XSRF-TOKEN cookie automatically.
+    try {
+      return (await executeFetch(url, options)) as T;
+    } catch (replayErr) {
+      if (replayErr instanceof ApiError && replayErr.status === 401 && sessionUnchanged()) {
+        sessionCoordinator.notifyUnauthorized();
+      }
+      throw replayErr;
+    }
+  }
+}

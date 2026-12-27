@@ -1,0 +1,8 @@
+/* The Tailwind theme that all stylesheets build on. */
+@import './tokens.generated.css';
+
+/* Accessibility override: Tailwind's zinc-500 fails AA on the dark surfaces, so it uses the
+   palette's muted text colour (`fg-subtle`, checked by theme-contrast.mjs) instead. */
+@theme {
+  --color-zinc-500: var(--color-fg-subtle);
+}
