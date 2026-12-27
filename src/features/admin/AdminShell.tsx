@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
+import { extractApiError } from '@/lib/api/validation';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useFlash } from '@/lib/ui/flash-context';
 import { Alert } from '@/components/ui/Alert';
@@ -28,13 +29,20 @@ const ADMIN_SECTIONS = [
 export function AdminShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { logout } = useAuth();
+  const { logout, isSigningOut } = useAuth();
   const { errorMessage, successMessage, setErrorMessage, setSuccessMessage } = useFlash();
   const { liveUpdatesEvicted, resumeLiveUpdates } = useAdminEvents();
 
   async function handleLogout() {
-    await logout();
-    router.replace('/');
+    setErrorMessage(null);
+    try {
+      await logout();
+      router.replace('/');
+    } catch (err) {
+      setErrorMessage(
+        extractApiError(err, 'Could not sign out right now. Your session may still be active.'),
+      );
+    }
   }
 
   return (
@@ -47,10 +55,11 @@ export function AdminShell({ children }: { children: ReactNode }) {
         <Button
           variant="danger"
           className="btn-logout"
-          onClick={handleLogout}
+          disabled={isSigningOut}
+          onClick={() => void handleLogout()}
           title="Log out of owner panel"
         >
-          Log Out
+          {isSigningOut ? 'Signing out…' : 'Log Out'}
         </Button>
       </PageHeader>
 

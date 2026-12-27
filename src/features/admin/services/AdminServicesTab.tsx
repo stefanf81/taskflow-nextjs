@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { RetailProductResponse, ServiceItem } from '@/types/api';
 import { catalogApi, shopApi } from '@/lib/api/endpoints';
 import { extractApiError } from '@/lib/api/validation';
@@ -43,33 +43,41 @@ export function AdminServicesTab() {
   const [prodOrder, setProdOrder] = useState('0');
   const [savingProduct, setSavingProduct] = useState(false);
 
-  const [reloadTick, setReloadTick] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadAll = useCallback(async () => {
-    setReloadTick((n) => n + 1);
-  }, []);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    try {
+      const [activeList, retiredList, productList] = await Promise.all([
+        catalogApi.listServices(controller.signal),
+        catalogApi.listRetiredServices(controller.signal),
+        catalogApi.listProducts(controller.signal),
+      ]);
+      if (controller.signal.aborted) return;
+      setServices(activeList);
+      setRetired(retiredList);
+      setProducts(productList);
+      setLoading(false);
+    } catch (err: unknown) {
+      if (controller.signal.aborted) return;
+      setErrorMessage(extractApiError(err, 'Could not load catalog data.'));
+      setLoading(false);
+    }
+  }, [setErrorMessage]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    Promise.all([
-      catalogApi.listServices(controller.signal),
-      catalogApi.listRetiredServices(controller.signal),
-      catalogApi.listProducts(controller.signal),
-    ])
-      .then(([activeList, retiredList, productList]) => {
-        if (controller.signal.aborted) return;
-        setServices(activeList);
-        setRetired(retiredList);
-        setProducts(productList);
-        setLoading(false);
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setErrorMessage(extractApiError(err, 'Could not load catalog data.'));
-        setLoading(false);
-      });
-    return () => controller.abort();
-  }, [reloadTick, setErrorMessage]);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadAll();
+    });
+    return () => {
+      active = false;
+      abortRef.current?.abort();
+    };
+  }, [loadAll]);
 
   async function handleSaveAnnouncement(event: FormEvent) {
     event.preventDefault();
@@ -164,7 +172,7 @@ export function AdminServicesTab() {
     const payload = {
       name: prodName.trim(),
       price: Number(prodPrice),
-      sortOrder: Number(prodOrder) || 0,
+      sortOrder: Math.max(0, Math.trunc(Number(prodOrder) || 0)),
       ...(prodSize.trim() ? { sizeLabel: prodSize.trim() } : {}),
       ...(editingProductVersion !== undefined ? { version: editingProductVersion } : {}),
     };
@@ -218,9 +226,9 @@ export function AdminServicesTab() {
         </form>
       </section>
 
-      {/* Service Catalog */}
+      {/* Services */}
       <section className="space-y-5 pt-6 border-t border-white/10">
-        <h2 className="text-lg font-black uppercase tracking-tight text-white">Service Catalog</h2>
+        <h2 className="text-lg font-black uppercase tracking-tight text-white">Service Menu</h2>
 
         <form
           onSubmit={handleSaveService}
@@ -229,7 +237,7 @@ export function AdminServicesTab() {
           <p className="text-xs font-bold uppercase tracking-wider text-accent">
             {editingServiceId !== null ? 'Edit Service' : 'Add New Service'}
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <input
               type="text"
               required
@@ -237,50 +245,48 @@ export function AdminServicesTab() {
               value={svcName}
               onChange={(e) => setSvcName(e.target.value)}
               placeholder="Service name"
-              className="form-control sm:col-span-2"
+              className="form-control"
             />
             <input
               type="text"
               required
-              aria-label="Service category"
+              aria-label="Category"
               value={svcCategory}
               onChange={(e) => setSvcCategory(e.target.value)}
-              placeholder="hair / beard / combo"
+              placeholder="Category (hair, beard, combo)"
               className="form-control"
             />
             <input
               type="number"
               required
-              min="1"
+              min="0.01"
               step="0.01"
-              aria-label="Service price"
+              aria-label="Price"
               value={svcPrice}
               onChange={(e) => setSvcPrice(e.target.value)}
               placeholder="Price"
               className="form-control"
             />
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
             <input
               type="number"
               required
-              min="15"
-              step="15"
+              min="5"
+              max="240"
               aria-label="Duration minutes"
               value={svcDuration}
               onChange={(e) => setSvcDuration(e.target.value)}
               placeholder="Duration (min)"
               className="form-control"
             />
-            <input
-              type="text"
-              aria-label="Service description"
-              value={svcDescription}
-              onChange={(e) => setSvcDescription(e.target.value)}
-              placeholder="Short description (optional)"
-              className="form-control sm:col-span-3"
-            />
           </div>
+          <input
+            type="text"
+            aria-label="Service description"
+            value={svcDescription}
+            onChange={(e) => setSvcDescription(e.target.value)}
+            placeholder="Short description (optional)"
+            className="form-control w-full"
+          />
           <div className="flex items-center gap-2">
             <Button type="submit" size="sm" disabled={savingService}>
               {savingService
@@ -327,7 +333,7 @@ export function AdminServicesTab() {
                       setSvcCategory(service.category);
                       setSvcPrice(String(service.price));
                       setSvcDuration(String(service.durationMinutes));
-                      setSvcDescription(service.description);
+                      setSvcDescription(service.description ?? '');
                     }}
                   >
                     Edit
@@ -384,7 +390,7 @@ export function AdminServicesTab() {
           <p className="text-xs font-bold uppercase tracking-wider text-accent">
             {editingProductId !== null ? 'Edit Product' : 'Add Retail Product'}
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
             <input
               type="text"
               required
@@ -411,6 +417,16 @@ export function AdminServicesTab() {
               value={prodSize}
               onChange={(e) => setProdSize(e.target.value)}
               placeholder="e.g. 100 ml"
+              className="form-control"
+            />
+            <input
+              type="number"
+              min="0"
+              step="1"
+              aria-label="Sort order"
+              value={prodOrder}
+              onChange={(e) => setProdOrder(e.target.value)}
+              placeholder="Order (0)"
               className="form-control"
             />
           </div>
@@ -441,9 +457,9 @@ export function AdminServicesTab() {
                   {product.name}{' '}
                   <span className="text-accent font-bold ml-1">{formatUsd(product.price)}</span>
                 </p>
-                {product.sizeLabel ? (
-                  <p className="text-xs text-zinc-400">{product.sizeLabel}</p>
-                ) : null}
+                <p className="text-xs text-zinc-400">
+                  {product.sizeLabel ? `${product.sizeLabel} · ` : ''}Order {product.sortOrder}
+                </p>
               </div>
               <div className="flex items-center gap-2">
                 <Button

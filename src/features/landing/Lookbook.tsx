@@ -1,48 +1,76 @@
 'use client';
 
 import { Icon } from '@/components/ui/Icon';
+import { crownIcon } from '@/components/ui/icons/crown';
 import { scissorsIcon } from '@/components/ui/icons/scissors';
 import { sparklesIcon } from '@/components/ui/icons/sparkles';
 import { windIcon } from '@/components/ui/icons/wind';
 
-export interface LookbookStyle {
+export interface LookbookSelection {
+  serviceId: number;
+  serviceName: string;
+  category: string;
+}
+
+export interface LookbookStyle extends LookbookSelection {
   id: string;
   name: string;
-  serviceMatch: string;
   tag: string;
   description: string;
   icon: string;
 }
 
-const LOOKBOOK_STYLES: readonly LookbookStyle[] = [
+/**
+ * Matches the seeded catalog services (`V5__create_service_catalog.sql`) by both id and name.
+ * The wizard resolves by id first, then case-insensitive exact name, and falls back to the card's
+ * category with a clear notice if the owner retired that service.
+ */
+export const LOOKBOOK_STYLES: readonly LookbookStyle[] = [
   {
-    id: 'executive-cut',
+    id: 'classic-cut',
+    serviceId: 1,
     name: 'Executive Scissor Cut',
-    serviceMatch: 'Classic Haircut',
+    serviceName: 'Classic Haircut',
+    category: 'hair',
     tag: 'Signature',
     description: 'Precision scissor work tailored to head shape, finished with a hot towel.',
     icon: scissorsIcon,
   },
   {
     id: 'skin-fade',
-    name: 'Precision Skin Fade',
-    serviceMatch: 'Skin Fade',
+    serviceId: 2,
+    name: 'Midnight Skin Fade',
+    serviceName: 'Modern Skin Fade',
+    category: 'hair',
     tag: 'Most Popular',
     description: 'Seamless zero-guard blend with razor-sharp line-up and matte finish.',
     icon: windIcon,
   },
   {
-    id: 'royal-combo',
-    name: 'Cut & Beard Sculpture',
-    serviceMatch: 'Haircut & Beard Combo',
-    tag: 'Full Ritual',
-    description: 'Complete haircut paired with straight-razor beard shaping and warm eucalyptus.',
+    id: 'beard-trim',
+    serviceId: 3,
+    name: 'Hot Towel Beard Sculpture',
+    serviceName: 'Beard Trim & Shave',
+    category: 'beard',
+    tag: 'Beard Care',
+    description:
+      'Straight-razor beard detailing, aromatic steam towel, and soothing pre-shave oil.',
     icon: sparklesIcon,
+  },
+  {
+    id: 'executive-package',
+    serviceId: 5,
+    name: 'The Executive Package',
+    serviceName: 'The Executive Package',
+    category: 'combo',
+    tag: 'Full Ritual',
+    description: 'Classic Haircut, full Beard Shave, facial wash, and essential-oil head massage.',
+    icon: crownIcon,
   },
 ];
 
 interface LookbookProps {
-  onSelectStyle: (serviceName: string) => void;
+  onSelectStyle: (selection: LookbookSelection) => void;
 }
 
 export function Lookbook({ onSelectStyle }: LookbookProps) {
@@ -65,12 +93,18 @@ export function Lookbook({ onSelectStyle }: LookbookProps) {
         </p>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
         {LOOKBOOK_STYLES.map((style) => (
           <button
             key={style.id}
             type="button"
-            onClick={() => onSelectStyle(style.serviceMatch)}
+            onClick={() =>
+              onSelectStyle({
+                serviceId: style.serviceId,
+                serviceName: style.serviceName,
+                category: style.category,
+              })
+            }
             className="card p-6 text-left group cursor-pointer flex flex-col justify-between gap-4"
           >
             <div>

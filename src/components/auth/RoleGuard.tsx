@@ -19,11 +19,12 @@ interface RoleGuardProps {
 }
 
 export function RoleGuard({ requiredRole, children }: RoleGuardProps) {
-  const { role, isBootstrapDone, bootstrap } = useAuth();
+  const { role, isBootstrapDone, isSigningOut, bootstrap } = useAuth();
   const { setErrorMessage } = useFlash();
   const router = useRouter();
 
   useEffect(() => {
+    if (isSigningOut) return;
     if (role === requiredRole) return;
 
     if (role === 'ROLE_ADMIN' || role === 'ROLE_CUSTOMER') {
@@ -56,7 +57,15 @@ export function RoleGuard({ requiredRole, children }: RoleGuardProps) {
     return () => {
       cancelled = true;
     };
-  }, [role, requiredRole, isBootstrapDone, bootstrap, router, setErrorMessage]);
+  }, [role, requiredRole, isBootstrapDone, isSigningOut, bootstrap, router, setErrorMessage]);
+
+  if (isSigningOut) {
+    return (
+      <div className="w-full px-4 sm:px-8 lg:px-16 pt-16 max-w-2xl mx-auto">
+        <EmptyState kind="loading" title="Signing out…" />
+      </div>
+    );
+  }
 
   if (role !== requiredRole) {
     return (

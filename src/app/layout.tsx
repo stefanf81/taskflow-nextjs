@@ -1,9 +1,10 @@
 import type { Metadata, Viewport } from 'next';
+import { headers } from 'next/headers';
 import type { ReactNode } from 'react';
 import { AppProviders } from '@/components/providers';
 import './globals.css';
 
-const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? 'https://taskflow.local';
+const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? 'https://taskflow.local').replace(/\/+$/, '');
 
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
@@ -40,7 +41,11 @@ export const viewport: Viewport = {
   themeColor: '#090d16',
 };
 
-export default function RootLayout({ children }: { children: ReactNode }) {
+export default async function RootLayout({ children }: { children: ReactNode }) {
+  // Reading the per-request nonce header opts document rendering into dynamic nonce propagation
+  // so Next.js attaches the matching CSP nonce to its hydration scripts.
+  await headers();
+
   return (
     <html lang="en" className="dark">
       <body className="min-h-screen bg-faint-barber text-zinc-100 font-sans antialiased">

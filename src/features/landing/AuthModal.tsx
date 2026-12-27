@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import type { LoginResponse } from '@/types/api';
 import { useAuth } from '@/lib/auth/auth-context';
 import { extractApiError } from '@/lib/api/validation';
@@ -11,16 +11,19 @@ import { keyRoundIcon } from '@/components/ui/icons/key-round';
 import { userIcon } from '@/components/ui/icons/user';
 import { xIcon } from '@/components/ui/icons/x';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import { useDialogFocus } from '@/components/ui/useDialogFocus';
 
 type AuthMode = 'login' | 'register';
 
 interface AuthModalProps {
+  notice?: string | null;
   onClose: () => void;
   onLoginSuccess: (res: LoginResponse) => void;
 }
 
-export function AuthModal({ onClose, onLoginSuccess }: AuthModalProps) {
+export function AuthModal({ notice = null, onClose, onLoginSuccess }: AuthModalProps) {
   const { login, register } = useAuth();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<AuthMode>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -31,13 +34,7 @@ export function AuthModal({ onClose, onLoginSuccess }: AuthModalProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  useDialogFocus(dialogRef, onClose);
 
   async function handleLogin(event: FormEvent) {
     event.preventDefault();
@@ -87,7 +84,11 @@ export function AuthModal({ onClose, onLoginSuccess }: AuthModalProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-card rounded-2xl p-6 sm:p-8 animate-fadeIn">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="modal-card rounded-2xl p-6 sm:p-8 animate-fadeIn focus:outline-none"
+      >
         <button
           type="button"
           className="modal-close"
@@ -108,6 +109,12 @@ export function AuthModal({ onClose, onLoginSuccess }: AuthModalProps) {
             ? 'Access your customer appointments or the shop owner panel.'
             : 'Track, reschedule, and manage your barbershop bookings in one place.'}
         </p>
+
+        {notice ? (
+          <Alert tone="warning" className="mb-4">
+            {notice}
+          </Alert>
+        ) : null}
 
         <SegmentedControl
           ariaLabel="Authentication mode"
@@ -257,10 +264,11 @@ export function AuthModal({ onClose, onLoginSuccess }: AuthModalProps) {
                 type="password"
                 autoComplete="new-password"
                 required
+                minLength={8}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="form-control w-full"
-                placeholder="At least 8 characters"
+                placeholder="Min 8 chars, letters & numbers"
               />
             </div>
 

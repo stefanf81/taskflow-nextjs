@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -9,16 +10,13 @@ import {
   type FormEvent,
   type Ref,
 } from 'react';
-import {
-  DEFAULT_TIME_SLOTS,
-  NO_PREFERENCE_BARBER,
-  openSlotsOn,
-  rescheduleDates,
-} from '@taskflow/domain';
-import type { AppointmentItem, BarberRating, PublicBarber, ServiceItem } from '@/types/api';
-import { appointmentsApi, barbersApi, catalogApi, reviewsApi } from '@/lib/api/endpoints';
-import { ApiError, extractApiError } from '@/lib/api/validation';
+import { DEFAULT_TIME_SLOTS, NO_PREFERENCE_BARBER, rescheduleDates } from '@taskflow/domain';
+import type { AppointmentItem, PublicBarber, ServiceItem } from '@/types/api';
+import { appointmentsApi, barbersApi, catalogApi } from '@/lib/api/endpoints';
+import { sessionCoordinator } from '@/lib/api/http-client';
+import { useAuth } from '@/lib/auth/auth-context';
 import { formatUsd } from '@/lib/format';
+import { usePublicRatings } from '@/lib/shop/public-ratings-context';
 import { useShopClock } from '@/lib/shop/shop-context';
 import {
   computeEstimatedEndTime,
@@ -34,12 +32,16 @@ import { calendarIcon } from '@/components/ui/icons/calendar';
 import { checkIcon } from '@/components/ui/icons/check';
 import { clockIcon } from '@/components/ui/icons/clock';
 import { scissorsIcon } from '@/components/ui/icons/scissors';
+import { searchIcon } from '@/components/ui/icons/search';
 import { shuffleIcon } from '@/components/ui/icons/shuffle';
 import { userRoundIcon } from '@/components/ui/icons/user-round';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import type { LookbookSelection } from '@/features/landing/Lookbook';
 import { ReceiptModal } from './ReceiptModal';
 import { ALL_CATEGORIES, categoryKey, categoryOptions } from './service-categories';
-import { toStylistProfiles, type RatingsDisplayState } from './stylist-profiles';
+import { toStylistProfiles } from './stylist-profiles';
+import { useBookingAvailability } from './useBookingAvailability';
+import { useBookingSubmission } from './useBookingSubmission';
 
 const WEEKDAY_SHORT = new Intl.DateTimeFormat('en-US', { weekday: 'short' });
 const MONTH_SHORT = new Intl.DateTimeFormat('en-US', { month: 'short' });
@@ -51,15 +53,8 @@ const STEPS = [
   { id: 4, label: 'Details' },
 ] as const;
 
-function generateIdempotencyKey(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `tf-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
-}
-
 export interface BookingWizardHandle {
-  selectLookbookService: (serviceName: string) => void;
+  selectLookbookService: (selection: LookbookSelection) => void;
 }
 
 interface BookingWizardProps {
@@ -71,99 +66,188 @@ interface BookingWizardProps {
 
 export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: BookingWizardProps) {
   const { now, rules } = useShopClock();
+  const { username } = useAuth();
+  const { ratings, ratingsState } = usePublicRatings();
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [servicesState, setServicesState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [barbers, setBarbers] = useState<PublicBarber[]>([]);
-  const [ratings, setRatings] = useState<BarberRating[]>([]);
-  const [ratingsState, setRatingsState] = useState<RatingsDisplayState>('loading');
 
   const [category, setCategory] = useState(ALL_CATEGORIES);
+  const [serviceSearch, setServiceSearch] = useState('');
   const [selectedService, setSelectedService] = useState<ServiceItem | null>(null);
   const [selectedBarber, setSelectedBarber] = useState<string>(NO_PREFERENCE_BARBER);
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [selectedTime, setSelectedTime] = useState<string>('');
   const [dayCount, setDayCount] = useState(14);
 
-  const [busySlotsState, setBusySlotsState] = useState<{ key: string; busy: string[] }>({
-    key: '',
-    busy: [],
-  });
-
   const [customerName, setCustomerName] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
 
-  // Guest email verification 428 challenge state
-  const [emailVerificationRequired, setEmailVerificationRequired] = useState(false);
-  const [emailCode, setEmailCode] = useState('');
-  const idempotencyKeyRef = useRef<string | null>(null);
+  const sessionContactRef = useRef({ customerName: '', customerEmail: '', customerPhone: '' });
+  const pendingLookbookRef = useRef<LookbookSelection | null>(null);
 
-  const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  const [confirmedAppointment, setConfirmedAppointment] = useState<AppointmentItem | null>(null);
+  const {
+    submitting,
+    emailVerificationRequired,
+    emailCode,
+    setEmailCode,
+    unconfirmedWarning,
+    errorMessage,
+    setErrorMessage,
+    successMessage,
+    setSuccessMessage,
+    receipt,
+    submitBooking,
+    resetSubmission,
+  } = useBookingSubmission(onBooked);
 
-  // Load catalog, public barbers, and public ratings
-  useEffect(() => {
-    const controller = new AbortController();
+  // Load catalog and public barbers
+  const loadCatalogAndBarbers = useCallback((signal?: AbortSignal) => {
+    setServicesState('loading');
     catalogApi
-      .listServices(controller.signal)
+      .listServices(signal)
       .then((items) => {
-        if (controller.signal.aborted) return;
+        if (signal?.aborted) return;
         setServices(items);
         setServicesState('ready');
       })
       .catch(() => {
-        if (!controller.signal.aborted) setServicesState('error');
+        if (!signal?.aborted) setServicesState('error');
       });
 
     barbersApi
-      .listPublic(controller.signal)
+      .listPublic(signal)
       .then((list) => {
-        if (!controller.signal.aborted) setBarbers(list);
+        if (!signal?.aborted) setBarbers(list);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) loadCatalogAndBarbers(controller.signal);
+    });
+    return () => controller.abort();
+  }, [loadCatalogAndBarbers]);
+
+  // Pre-fill signed-in customer contact fields from session principal & latest booking without
+  // overwriting anything the customer already typed.
+  useEffect(() => {
+    if (!isCustomer) return;
+    const emailFromSession = username.includes('@') ? username : '';
+    const controller = new AbortController();
+
+    if (emailFromSession) {
+      sessionContactRef.current.customerEmail = emailFromSession;
+      void Promise.resolve().then(() => {
+        if (!controller.signal.aborted) {
+          setCustomerEmail((prev) => prev || emailFromSession);
+        }
+      });
+    }
+
+    appointmentsApi
+      .listCustomerAppointments(0, 1, controller.signal)
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        const latest = page.content[0];
+        if (!latest) return;
+        sessionContactRef.current = {
+          customerName: latest.customerName ?? '',
+          customerEmail: emailFromSession || latest.customerEmail || '',
+          customerPhone: latest.customerPhone ?? '',
+        };
+        setCustomerName((prev) => prev || sessionContactRef.current.customerName);
+        setCustomerEmail((prev) => prev || sessionContactRef.current.customerEmail);
+        setCustomerPhone((prev) => prev || sessionContactRef.current.customerPhone);
       })
       .catch(() => undefined);
 
-    reviewsApi
-      .listRatings(controller.signal)
-      .then((list) => {
-        if (!controller.signal.aborted) {
-          setRatings(list);
-          setRatingsState('ready');
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setRatingsState('error');
-      });
-
     return () => controller.abort();
+  }, [isCustomer, username]);
+
+  // Clear private contact details and search whenever the session changes (shared-device hygiene).
+  useEffect(() => {
+    return sessionCoordinator.onSessionChanged(() => {
+      sessionContactRef.current = { customerName: '', customerEmail: '', customerPhone: '' };
+      setCustomerName('');
+      setCustomerEmail('');
+      setCustomerPhone('');
+      setServiceSearch('');
+    });
   }, []);
+
+  const applyLookbookSelection = useCallback(
+    (selection: LookbookSelection, catalog: ServiceItem[]) => {
+      const wanted = selection.serviceName.toLowerCase();
+      const match =
+        catalog.find((s) => s.id === selection.serviceId) ??
+        catalog.find((s) => s.name.toLowerCase() === wanted);
+
+      if (!match) {
+        const key = categoryKey(selection.category);
+        setCategory(catalog.some((s) => categoryKey(s.category) === key) ? key : ALL_CATEGORIES);
+        setServiceSearch('');
+        setStep(1);
+        setErrorMessage(
+          `${selection.serviceName} is not available right now. Please choose a service from the list.`,
+        );
+        return;
+      }
+
+      setErrorMessage(null);
+      setSelectedService(match);
+      setSelectedTime('');
+      setCategory(categoryKey(match.category));
+      setServiceSearch('');
+      setStep(2);
+      setSuccessMessage(`Lookbook style selected: ${match.name}. Choose your stylist next.`);
+    },
+    [setErrorMessage, setSuccessMessage],
+  );
+
+  // If a lookbook card was clicked while catalog was still loading, apply once settled.
+  useEffect(() => {
+    if (servicesState === 'loading' || !pendingLookbookRef.current) return;
+    const queued = pendingLookbookRef.current;
+    pendingLookbookRef.current = null;
+    void Promise.resolve().then(() => applyLookbookSelection(queued, services));
+  }, [servicesState, services, applyLookbookSelection]);
 
   useImperativeHandle(
     wizardRef,
     () => ({
-      selectLookbookService(serviceName: string) {
-        const lower = serviceName.toLowerCase();
-        const match =
-          services.find((s) => s.name.toLowerCase() === lower) ??
-          services.find((s) => s.name.toLowerCase().includes(lower));
-        if (match) {
-          setSelectedService(match);
-          setStep(2);
+      selectLookbookService(selection: LookbookSelection) {
+        if (servicesState === 'loading') {
+          pendingLookbookRef.current = selection;
+          return;
         }
+        applyLookbookSelection(selection, services);
       },
     }),
-    [services],
+    [servicesState, services, applyLookbookSelection],
   );
 
   const categories = useMemo(() => categoryOptions(services), [services]);
 
   const filteredServices = useMemo(() => {
-    if (category === ALL_CATEGORIES) return services;
-    return services.filter((s) => categoryKey(s.category) === category);
-  }, [services, category]);
+    const query = serviceSearch.trim().toLowerCase();
+    return services.filter((s) => {
+      if (category !== ALL_CATEGORIES && categoryKey(s.category) !== category) {
+        return false;
+      }
+      if (!query) return true;
+      return (
+        s.name.toLowerCase().includes(query) ||
+        (s.description?.toLowerCase().includes(query) ?? false) ||
+        s.category.toLowerCase().includes(query)
+      );
+    });
+  }, [services, category, serviceSearch]);
 
   const stylistProfiles = useMemo(
     () => toStylistProfiles(barbers, ratings, ratingsState),
@@ -180,36 +264,16 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
     return bookableDates[0] ?? '';
   }, [selectedDate, bookableDates]);
 
-  const slotsKey =
-    step >= 3 && activeDate ? `${selectedBarber}|${activeDate}|${selectedService?.name ?? ''}` : '';
+  const availability = useBookingAvailability(
+    step >= 3,
+    selectedBarber,
+    activeDate,
+    selectedService?.name,
+    now,
+    rules,
+  );
 
-  // Load busy slots whenever barber, date, or service changes on step 3+
-  useEffect(() => {
-    if (!slotsKey || !activeDate) return;
-    const controller = new AbortController();
-    appointmentsApi
-      .getBusySlots(selectedBarber, activeDate, selectedService?.name, controller.signal)
-      .then((busy) => {
-        if (!controller.signal.aborted) {
-          setBusySlotsState({ key: slotsKey, busy });
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setBusySlotsState({ key: slotsKey, busy: [] });
-        }
-      });
-    return () => controller.abort();
-  }, [slotsKey, activeDate, selectedBarber, selectedService?.name]);
-
-  const loadingSlots = Boolean(slotsKey) && busySlotsState.key !== slotsKey;
-
-  const openSlots = useMemo(() => {
-    const busy = busySlotsState.key === slotsKey ? busySlotsState.busy : [];
-    return activeDate ? openSlotsOn(activeDate, now, rules, DEFAULT_TIME_SLOTS, busy) : [];
-  }, [activeDate, now, rules, busySlotsState, slotsKey]);
-
-  const effectiveTime = openSlots.includes(selectedTime) ? selectedTime : '';
+  const effectiveTime = availability.openSlots.includes(selectedTime) ? selectedTime : '';
 
   const estimatedEndTime = useMemo(() => {
     if (!effectiveTime || !selectedService) return '';
@@ -218,64 +282,62 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!selectedService || !activeDate || !effectiveTime) return;
-    setErrorMessage(null);
-    setSuccessMessage(null);
-    setSubmitting(true);
+    if (!selectedService || !activeDate) return;
 
-    if (!idempotencyKeyRef.current) {
-      idempotencyKeyRef.current = generateIdempotencyKey();
+    if (availability.status !== 'ready') {
+      setErrorMessage(
+        availability.error ?? 'Availability is still loading. Please wait or retry before booking.',
+      );
+      setStep(3);
+      return;
     }
 
-    try {
-      const created = await appointmentsApi.createAppointment(
-        {
-          customerName: customerName.trim(),
-          customerEmail: customerEmail.trim(),
-          customerPhone: customerPhone.trim(),
-          barberName: selectedBarber,
-          serviceType: selectedService.name,
-          bookingDate: activeDate,
-          bookingTime: effectiveTime,
-        },
-        idempotencyKeyRef.current,
-        emailVerificationRequired && emailCode.trim() ? emailCode.trim() : undefined,
-      );
+    if (!effectiveTime || availability.busySlots.includes(effectiveTime)) {
+      setErrorMessage('That time slot is no longer available. Please pick another slot.');
+      setSelectedTime('');
+      setStep(3);
+      availability.retry();
+      return;
+    }
 
-      idempotencyKeyRef.current = null;
-      setEmailVerificationRequired(false);
-      setEmailCode('');
-      setConfirmedAppointment(created);
-      setSuccessMessage(`Appointment ${created.publicId} confirmed!`);
-      onBooked?.(created);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 428) {
-        setEmailVerificationRequired(true);
-        setErrorMessage(
-          extractApiError(
-            err,
-            'We emailed a 16-character verification code to your address. Enter it below to confirm your booking.',
-          ),
-        );
-      } else {
-        idempotencyKeyRef.current = null;
-        setErrorMessage(extractApiError(err, 'Could not complete your booking. Please try again.'));
-      }
-    } finally {
-      setSubmitting(false);
+    const outcome = await submitBooking(
+      {
+        customerName: customerName.trim(),
+        customerEmail: customerEmail.trim(),
+        customerPhone: customerPhone.trim(),
+        barberName: selectedBarber,
+        serviceType: selectedService.name,
+        bookingDate: activeDate,
+        bookingTime: effectiveTime,
+      },
+      selectedService.price,
+    );
+
+    if (outcome.conflict) {
+      setSelectedTime('');
+      setStep(3);
+      availability.retry();
     }
   }
 
   function resetWizard() {
-    setConfirmedAppointment(null);
+    resetSubmission();
     setStep(1);
     setSelectedService(null);
     setSelectedBarber(NO_PREFERENCE_BARBER);
     setSelectedDate('');
     setSelectedTime('');
-    setEmailVerificationRequired(false);
-    setEmailCode('');
-    idempotencyKeyRef.current = null;
+    setServiceSearch('');
+    if (isCustomer) {
+      setCustomerName(sessionContactRef.current.customerName);
+      setCustomerEmail(sessionContactRef.current.customerEmail);
+      setCustomerPhone(sessionContactRef.current.customerPhone);
+    } else {
+      // Clear guest contact info after booking so nothing lingers on a shared device.
+      setCustomerName('');
+      setCustomerEmail('');
+      setCustomerPhone('');
+    }
   }
 
   return (
@@ -285,6 +347,8 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
           {errorMessage}
         </Alert>
       ) : null}
+
+      {unconfirmedWarning ? <Alert tone="warning">{unconfirmedWarning}</Alert> : null}
 
       <div role="status">
         {successMessage ? (
@@ -336,7 +400,7 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Main Wizard Card */}
         <div className="lg:col-span-8 card p-6 sm:p-8 min-h-[480px]">
-          {/* Step 1: Service Selection (no entrance animation on initial load for LCP/contrast stability) */}
+          {/* Step 1: Service Selection */}
           {step === 1 ? (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -356,6 +420,21 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                 />
               </div>
 
+              <div className="relative">
+                <Icon
+                  icon={searchIcon}
+                  className="size-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                />
+                <input
+                  type="search"
+                  aria-label="Search services"
+                  value={serviceSearch}
+                  onChange={(e) => setServiceSearch(e.target.value)}
+                  placeholder="Search haircuts, fades, beard care…"
+                  className="search-input"
+                />
+              </div>
+
               {servicesState === 'loading' ? (
                 <EmptyState kind="loading" title="Loading service menu…" />
               ) : servicesState === 'error' ? (
@@ -364,25 +443,12 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                   title="Could not load the service menu."
                   description="Please check that the backend is reachable and retry."
                 >
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setServicesState('loading');
-                      catalogApi
-                        .listServices()
-                        .then((items) => {
-                          setServices(items);
-                          setServicesState('ready');
-                        })
-                        .catch(() => setServicesState('error'));
-                    }}
-                  >
+                  <Button variant="secondary" size="sm" onClick={() => loadCatalogAndBarbers()}>
                     Retry
                   </Button>
                 </EmptyState>
               ) : filteredServices.length === 0 ? (
-                <EmptyState title="No services in this category." />
+                <EmptyState title="No matching services found." />
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {filteredServices.map((service) => {
@@ -444,7 +510,7 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                   2. Choose Your Barber
                 </h2>
                 <p className="text-xs text-zinc-400 mt-1">
-                  Pick a preferred master barber or let us assign the first available chair.
+                  Pick a preferred master barber or choose No Preference for maximum availability.
                 </p>
               </div>
 
@@ -456,65 +522,48 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                     setSelectedBarber(NO_PREFERENCE_BARBER);
                     setSelectedTime('');
                   }}
-                  className={`card p-5 text-left cursor-pointer flex flex-col justify-between gap-3 ${
+                  className={`card p-5 text-left cursor-pointer flex items-center gap-4 ${
                     selectedBarber === NO_PREFERENCE_BARBER ? 'selected-service-item' : ''
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <span className="size-9 rounded-full bg-accent/10 text-accent flex items-center justify-center">
-                        <Icon icon={shuffleIcon} className="size-4" />
-                      </span>
-                      <div>
-                        <h3 className="text-sm font-extrabold text-white">
-                          {NO_PREFERENCE_BARBER}
-                        </h3>
-                        <p className="text-xs text-zinc-400">Fastest availability</p>
-                      </div>
-                    </div>
+                  <span className="size-11 rounded-full bg-accent/10 text-accent border border-accent/20 flex items-center justify-center shrink-0">
+                    <Icon icon={shuffleIcon} className="size-5" />
+                  </span>
+                  <div>
+                    <h3 className="text-base font-extrabold text-white">No Preference</h3>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      First available master barber at your chosen time.
+                    </p>
                   </div>
-                  <p className="text-xs text-zinc-400">
-                    Automatically pairs you with an available master barber for your time slot.
-                  </p>
                 </button>
 
-                {stylistProfiles.map((stylist) => {
-                  const selected = selectedBarber === stylist.name;
+                {stylistProfiles.map((profile) => {
+                  const selected = selectedBarber === profile.name;
                   return (
                     <button
-                      key={stylist.name}
+                      key={profile.name}
                       type="button"
                       aria-pressed={selected}
                       onClick={() => {
-                        setSelectedBarber(stylist.name);
+                        setSelectedBarber(profile.name);
                         setSelectedTime('');
                       }}
-                      className={`card p-5 text-left cursor-pointer flex flex-col justify-between gap-3 ${
+                      className={`card p-5 text-left cursor-pointer flex items-center gap-4 ${
                         selected ? 'selected-service-item' : ''
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                          <span className="size-9 rounded-full bg-white/5 text-accent flex items-center justify-center">
-                            <Icon icon={userRoundIcon} className="size-4" />
-                          </span>
-                          <div>
-                            <h3 className="text-sm font-extrabold text-white">{stylist.name}</h3>
-                            <p className="text-xs text-zinc-400">{stylist.title}</p>
-                          </div>
-                        </div>
-                        {stylist.badge ? (
-                          <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-accent/10 text-accent border border-accent/20">
-                            {stylist.badge}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="flex items-center justify-between text-xs pt-2 border-t border-white/5">
-                        <span className="text-zinc-400">{stylist.specialty}</span>
-                        <span className="font-bold text-accent">
-                          {stylist.rating}{' '}
-                          <span className="text-zinc-500 font-normal">({stylist.reviews})</span>
-                        </span>
+                      <span className="size-11 rounded-full bg-white/5 text-accent border border-white/10 flex items-center justify-center shrink-0">
+                        <Icon icon={userRoundIcon} className="size-5" />
+                      </span>
+                      <div className="min-w-0">
+                        <h3 className="text-base font-extrabold text-white truncate">
+                          {profile.name}
+                        </h3>
+                        <p className="text-xs text-zinc-400 mt-0.5">{profile.specialty}</p>
+                        <p className="text-xs font-semibold text-accent mt-1">
+                          {profile.rating}{' '}
+                          <span className="text-zinc-400 font-normal">({profile.reviews})</span>
+                        </p>
                       </div>
                     </button>
                   );
@@ -533,70 +582,84 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
           {/* Step 3: Date & Time */}
           {step === 3 ? (
             <div className="space-y-6 animate-fadeIn">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-xl font-black uppercase tracking-tight text-white">
-                    3. Select Date &amp; Time
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-1">
-                    Real-time availability for{' '}
-                    <strong className="text-zinc-200">{selectedBarber}</strong>.
-                  </p>
-                </div>
-                {activeDate ? (
-                  <span className="text-xs font-semibold text-accent">
-                    {formatLocalDate(activeDate)}
+              <div>
+                <h2 className="text-xl font-black uppercase tracking-tight text-white">
+                  3. Select Date &amp; Time
+                </h2>
+                <p className="text-xs text-zinc-400 mt-1">
+                  Showing live availability in the shop&apos;s local time zone.
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                    Choose a Date
                   </span>
+                  {activeDate ? (
+                    <span className="text-xs font-semibold text-accent">
+                      {formatLocalDate(activeDate)}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="grid grid-cols-4 sm:grid-cols-7 gap-2">
+                  {bookableDates.map((dateStr) => {
+                    const parsed = parseLocalDate(dateStr);
+                    const selected = dateStr === activeDate;
+                    return (
+                      <button
+                        key={dateStr}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setSelectedDate(dateStr);
+                          setSelectedTime('');
+                        }}
+                        className={`slot-picker-btn date-chip-btn cursor-pointer ${selected ? 'slot-selected' : ''}`}
+                      >
+                        <span className="date-chip-weekday">{WEEKDAY_SHORT.format(parsed)}</span>
+                        <span className="date-chip-day">{parsed.getDate()}</span>
+                        <span className="date-chip-month">{MONTH_SHORT.format(parsed)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {dayCount < rules.maxAdvanceDays ? (
+                  <button
+                    type="button"
+                    onClick={() => setDayCount((c) => Math.min(c + 14, rules.maxAdvanceDays))}
+                    className="text-xs font-semibold text-accent hover:underline cursor-pointer"
+                  >
+                    Show more dates
+                  </button>
                 ) : null}
               </div>
 
-              <div className="grid grid-cols-4 sm:grid-cols-7 gap-2">
-                {bookableDates.map((dateStr) => {
-                  const parsed = parseLocalDate(dateStr);
-                  const selected = dateStr === activeDate;
-                  return (
-                    <button
-                      key={dateStr}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => {
-                        setSelectedDate(dateStr);
-                        setSelectedTime('');
-                      }}
-                      className={`slot-picker-btn date-chip-btn cursor-pointer ${selected ? 'slot-selected' : ''}`}
-                    >
-                      <span className="date-chip-weekday">{WEEKDAY_SHORT.format(parsed)}</span>
-                      <span className="date-chip-day">{parsed.getDate()}</span>
-                      <span className="date-chip-month">{MONTH_SHORT.format(parsed)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {dayCount < rules.maxAdvanceDays ? (
-                <button
-                  type="button"
-                  onClick={() => setDayCount((c) => Math.min(c + 14, rules.maxAdvanceDays))}
-                  className="text-xs font-semibold text-accent hover:underline cursor-pointer"
-                >
-                  Show more dates
-                </button>
-              ) : null}
-
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">
-                  Available Times
-                </h3>
-                {loadingSlots ? (
-                  <p className="text-xs text-zinc-400 py-4">Checking live availability…</p>
-                ) : openSlots.length === 0 ? (
+              <div className="space-y-3">
+                <span className="block text-xs font-bold uppercase tracking-wider text-zinc-400">
+                  Available Time Slots
+                </span>
+                {availability.status === 'loading' ? (
+                  <EmptyState kind="loading" title="Checking real-time slot availability…" />
+                ) : availability.status === 'error' ? (
+                  <Alert
+                    tone="error"
+                    action={
+                      <Button variant="secondary" size="sm" onClick={availability.retry}>
+                        Retry
+                      </Button>
+                    }
+                  >
+                    {availability.error ?? 'Could not check availability right now.'}
+                  </Alert>
+                ) : availability.openSlots.length === 0 ? (
                   <EmptyState
                     title="No open slots on this date."
-                    description="Try selecting another date or choosing No Preference for your barber."
+                    description="Try selecting another date or choosing No Preference for your stylist."
                   />
                 ) : (
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
-                    {openSlots.map((slot) => {
+                    {availability.openSlots.map((slot) => {
                       const selected = slot === effectiveTime;
                       return (
                         <button
@@ -606,7 +669,6 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                           onClick={() => setSelectedTime(slot)}
                           className={`slot-picker-btn time-slot-btn ${selected ? 'slot-selected' : ''}`}
                         >
-                          <Icon icon={clockIcon} className="size-3.5" />
                           {formatTime12Hour(slot)}
                         </button>
                       );
@@ -619,14 +681,17 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                 <Button variant="secondary" onClick={() => setStep(2)}>
                   Back
                 </Button>
-                <Button disabled={!activeDate || !effectiveTime} onClick={() => setStep(4)}>
+                <Button
+                  disabled={availability.status !== 'ready' || !activeDate || !effectiveTime}
+                  onClick={() => setStep(4)}
+                >
                   Continue to Details
                 </Button>
               </div>
             </div>
           ) : null}
 
-          {/* Step 4: Contact Details & Confirmation */}
+          {/* Step 4: Contact Details & Submission */}
           {step === 4 ? (
             <form onSubmit={handleSubmit} className="space-y-5 animate-fadeIn">
               <div>
@@ -634,7 +699,7 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                   4. Your Details
                 </h2>
                 <p className="text-xs text-zinc-400 mt-1">
-                  We&apos;ll send your confirmation code and reminders to this email.
+                  We&apos;ll send your booking reference and shop approval updates to this email.
                 </p>
               </div>
 
@@ -706,8 +771,8 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                     Email Verification Code (16 characters)
                   </label>
                   <p className="text-xs text-zinc-300">
-                    Check your inbox for the verification code and enter it below to finalize your
-                    booking.
+                    Check your inbox for the verification code and enter it below to submit your
+                    booking request.
                   </p>
                   <input
                     id="booking-email-code"
@@ -725,12 +790,14 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                 <Button variant="secondary" onClick={() => setStep(3)} disabled={submitting}>
                   Back
                 </Button>
-                <Button type="submit" disabled={submitting}>
+                <Button type="submit" disabled={submitting || availability.status !== 'ready'}>
                   {submitting
-                    ? 'Confirming…'
-                    : emailVerificationRequired
-                      ? 'Verify & Confirm Booking'
-                      : 'Confirm Booking'}
+                    ? 'Submitting…'
+                    : unconfirmedWarning
+                      ? 'Retry Booking'
+                      : emailVerificationRequired
+                        ? 'Verify & Request Booking'
+                        : 'Request Booking'}
                 </Button>
               </div>
             </form>
@@ -794,11 +861,11 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
         </aside>
       </div>
 
-      {confirmedAppointment ? (
+      {receipt ? (
         <ReceiptModal
-          appointment={confirmedAppointment}
-          price={selectedService?.price}
-          guestEmail={customerEmail.trim()}
+          appointment={receipt.appointment}
+          price={receipt.agreedPrice}
+          guestEmail={receipt.guestEmail}
           isCustomer={isCustomer}
           onClose={resetWizard}
         />

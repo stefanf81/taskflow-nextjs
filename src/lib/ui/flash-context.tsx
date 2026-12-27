@@ -1,6 +1,15 @@
 'use client';
 
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
+import { sessionCoordinator } from '@/lib/api/http-client';
 
 interface FlashContextValue {
   errorMessage: string | null;
@@ -20,6 +29,13 @@ export function FlashProvider({ children }: { children: ReactNode }) {
     setErrorMessage(null);
     setSuccessMessage(null);
   }, []);
+
+  // Wipe private customer names, booking references, and error notices on any session transition.
+  useEffect(() => {
+    return sessionCoordinator.onSessionChanged(() => {
+      clearMessages();
+    });
+  }, [clearMessages]);
 
   const value = useMemo<FlashContextValue>(
     () => ({

@@ -100,7 +100,7 @@
 
   .btn-secondary {
     background-color: var(--color-surface);
-    color: var(--color-fg-muted);
+    color: var(--color-fg);
     border: 1px solid var(--shade-line);
     box-shadow: var(--shadow-sm);
   }

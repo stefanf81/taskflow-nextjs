@@ -1,19 +1,30 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
+import { extractApiError } from '@/lib/api/validation';
 import { useAuth } from '@/lib/auth/auth-context';
+import { useFlash } from '@/lib/ui/flash-context';
+import { Alert } from '@/components/ui/Alert';
 import { Button, ButtonLink } from '@/components/ui/Button';
 import { calendarIcon } from '@/components/ui/icons/calendar';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { BookingWizard } from '@/features/booking/BookingWizard';
 
 export default function CustomerBookPage() {
-  const { logout } = useAuth();
+  const { logout, isSigningOut } = useAuth();
+  const { errorMessage, setErrorMessage } = useFlash();
   const router = useRouter();
 
   async function handleLogout() {
-    await logout();
-    router.replace('/');
+    setErrorMessage(null);
+    try {
+      await logout();
+      router.replace('/');
+    } catch (err) {
+      setErrorMessage(
+        extractApiError(err, 'Could not sign out right now. Your session may still be active.'),
+      );
+    }
   }
 
   return (
@@ -26,10 +37,21 @@ export default function CustomerBookPage() {
         <ButtonLink variant="secondary" href="/customer">
           Back to My Appointments
         </ButtonLink>
-        <Button variant="danger" className="btn-logout" onClick={handleLogout}>
-          Log Out
+        <Button
+          variant="danger"
+          className="btn-logout"
+          disabled={isSigningOut}
+          onClick={() => void handleLogout()}
+        >
+          {isSigningOut ? 'Signing out…' : 'Log Out'}
         </Button>
       </PageHeader>
+
+      {errorMessage ? (
+        <Alert tone="error" className="mb-6" dismissible onDismiss={() => setErrorMessage(null)}>
+          {errorMessage}
+        </Alert>
+      ) : null}
 
       <BookingWizard isCustomer />
     </main>

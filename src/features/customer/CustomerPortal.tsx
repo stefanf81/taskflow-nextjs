@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { isCustomerCancellable } from '@taskflow/domain';
 import type { AppointmentItem } from '@/types/api';
@@ -29,8 +29,13 @@ import { EmailVerification } from './EmailVerification';
 
 const PAGE_SIZE = 10;
 
+function isCalendarExportable(status: string): boolean {
+  const upper = status.toUpperCase();
+  return upper === 'PENDING' || upper === 'APPROVED';
+}
+
 export function CustomerPortal() {
-  const { emailVerified, logout } = useAuth();
+  const { emailVerified, logout, isSigningOut } = useAuth();
   const { now } = useShopClock();
   const { errorMessage, successMessage, setErrorMessage, setSuccessMessage } = useFlash();
   const router = useRouter();
@@ -40,44 +45,59 @@ export function CustomerPortal() {
   const [totalPages, setTotalPages] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [reschedulingId, setReschedulingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const [reloadTick, setReloadTick] = useState(0);
-
-  const triggerReload = useCallback(() => {
-    setLoading(true);
-    setReloadTick((n) => n + 1);
-  }, []);
-
-  useEffect(() => {
-    if (!emailVerified) return;
-    const controller = new AbortController();
-    appointmentsApi
-      .listCustomerAppointments(page, PAGE_SIZE, controller.signal)
-      .then((res) => {
+  const loadAppointments = useCallback(
+    async (targetPage = page) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const res = await appointmentsApi.listCustomerAppointments(
+          targetPage,
+          PAGE_SIZE,
+          controller.signal,
+        );
         if (controller.signal.aborted) return;
         setAppointments(res.content);
         setTotalPages(res.page.totalPages);
-        setLoadError(null);
         setLoading(false);
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (controller.signal.aborted) return;
         setLoadError(extractApiError(err, 'Could not load your appointments.'));
         setLoading(false);
-      });
-    return () => controller.abort();
-  }, [emailVerified, page, reloadTick]);
+      }
+    },
+    [page],
+  );
 
-  const loadAppointments = useCallback(async () => {
-    triggerReload();
-  }, [triggerReload]);
+  useEffect(() => {
+    if (!emailVerified) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadAppointments(page);
+    });
+    return () => {
+      active = false;
+      abortRef.current?.abort();
+    };
+  }, [emailVerified, page, loadAppointments]);
 
   async function handleLogout() {
-    await logout();
-    router.replace('/');
+    setErrorMessage(null);
+    try {
+      await logout();
+      router.replace('/');
+    } catch (err) {
+      setErrorMessage(
+        extractApiError(err, 'Could not sign out right now. Your session may still be active.'),
+      );
+    }
   }
 
   async function handleCancel(item: AppointmentItem) {
@@ -85,8 +105,8 @@ export function CustomerPortal() {
     setBusyId(item.publicId);
     try {
       await appointmentsApi.cancelCustomerAppointment(item.publicId);
-      setSuccessMessage(`Appointment ${item.publicId} cancelled.`);
-      await loadAppointments();
+      setSuccessMessage(`Appointment ${item.publicId} has been cancelled.`);
+      await loadAppointments(page);
     } catch (err) {
       setActionError(extractApiError(err, 'Could not cancel this appointment.'));
     } finally {
@@ -104,9 +124,9 @@ export function CustomerPortal() {
       });
       setReschedulingId(null);
       setSuccessMessage(
-        `Appointment ${updated.publicId} moved to ${formatLocalDate(updated.bookingDate)} at ${formatTime12Hour(updated.bookingTime)}.`,
+        `Appointment ${updated.publicId} moved to ${formatLocalDate(updated.bookingDate)} at ${formatTime12Hour(updated.bookingTime)}. It is pending the shop's confirmation again.`,
       );
-      await loadAppointments();
+      await loadAppointments(page);
     } catch (err) {
       setActionError(extractApiError(err, 'Could not reschedule this appointment.'));
     } finally {
@@ -118,9 +138,12 @@ export function CustomerPortal() {
     setActionError(null);
     try {
       const exported = await appointmentsApi.exportCustomerCalendar(item.publicId);
-      downloadTextFile(exported.content, exported.filename, ICS_MIME_TYPE);
+      const ok = downloadTextFile(exported.content, exported.filename, ICS_MIME_TYPE);
+      if (!ok) {
+        setActionError('Could not start calendar download in this browser.');
+      }
     } catch (err) {
-      setActionError(extractApiError(err, 'Could not download calendar invite.'));
+      setActionError(extractApiError(err, 'Could not download the calendar file.'));
     }
   }
 
@@ -129,11 +152,16 @@ export function CustomerPortal() {
       <PageHeader
         icon={circleUserIcon}
         title="My Appointments"
-        subtitle="Manage your upcoming barbershop reservations"
+        subtitle="View, reschedule, or manage your upcoming barbershop bookings"
       >
-        <ButtonLink href="/customer/book">Book an appointment</ButtonLink>
-        <Button variant="danger" className="btn-logout" onClick={handleLogout}>
-          Log Out
+        <ButtonLink href="/customer/book">Book Another Appointment</ButtonLink>
+        <Button
+          variant="danger"
+          className="btn-logout"
+          disabled={isSigningOut}
+          onClick={() => void handleLogout()}
+        >
+          {isSigningOut ? 'Signing out…' : 'Log Out'}
         </Button>
       </PageHeader>
 
@@ -170,7 +198,7 @@ export function CustomerPortal() {
           <h2 className="sr-only">Your appointments</h2>
           {loadError ? (
             <EmptyState kind="error" title={loadError}>
-              <Button variant="secondary" onClick={() => void loadAppointments()}>
+              <Button variant="secondary" onClick={() => void loadAppointments(page)}>
                 Retry
               </Button>
             </EmptyState>
@@ -187,6 +215,7 @@ export function CustomerPortal() {
             <div className="space-y-4">
               {appointments.map((item) => {
                 const cancellable = isCustomerCancellable(item, now);
+                const exportable = isCalendarExportable(item.status);
                 const isBusy = busyId === item.publicId;
                 const isRescheduling = reschedulingId === item.publicId;
 
@@ -224,14 +253,16 @@ export function CustomerPortal() {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void handleDownloadIcs(item)}
-                        >
-                          <Icon icon={downloadIcon} className="size-3.5" />
-                          .ics
-                        </Button>
+                        {exportable ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void handleDownloadIcs(item)}
+                          >
+                            <Icon icon={downloadIcon} className="size-3.5" />
+                            .ics
+                          </Button>
+                        ) : null}
                         {cancellable ? (
                           <>
                             <Button

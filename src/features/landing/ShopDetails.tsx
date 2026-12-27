@@ -3,9 +3,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { openingHoursRows } from '@taskflow/domain';
 import type { RetailProductResponse } from '@taskflow/schemas';
-import type { BarberRating } from '@/types/api';
-import { catalogApi, reviewsApi } from '@/lib/api/endpoints';
+import { catalogApi } from '@/lib/api/endpoints';
 import { formatUsd } from '@/lib/format';
+import { usePublicRatings } from '@/lib/shop/public-ratings-context';
 import { useShopClock } from '@/lib/shop/shop-context';
 import { Icon } from '@/components/ui/Icon';
 import { clockIcon } from '@/components/ui/icons/clock';
@@ -14,23 +14,25 @@ import { starIcon } from '@/components/ui/icons/star';
 
 export function ShopDetails() {
   const { rules } = useShopClock();
+  const { ratings, ratingsState } = usePublicRatings();
   const [products, setProducts] = useState<RetailProductResponse[]>([]);
-  const [ratings, setRatings] = useState<BarberRating[]>([]);
-  const [loaded, setLoaded] = useState(false);
+  const [productsLoaded, setProductsLoaded] = useState(false);
 
   const hoursRows = useMemo(() => openingHoursRows(rules), [rules]);
 
   useEffect(() => {
     const controller = new AbortController();
-    Promise.allSettled([
-      catalogApi.listProducts(controller.signal),
-      reviewsApi.listRatings(controller.signal),
-    ]).then(([prodRes, ratRes]) => {
-      if (controller.signal.aborted) return;
-      if (prodRes.status === 'fulfilled') setProducts(prodRes.value);
-      if (ratRes.status === 'fulfilled') setRatings(ratRes.value);
-      setLoaded(true);
-    });
+    catalogApi
+      .listProducts(controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) {
+          setProducts(list);
+          setProductsLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setProductsLoaded(true);
+      });
     return () => controller.abort();
   }, []);
 
@@ -70,7 +72,7 @@ export function ShopDetails() {
             In-Shop Apothecary
           </h2>
         </div>
-        {!loaded ? (
+        {!productsLoaded ? (
           <p className="text-xs text-zinc-500 py-4">Loading grooming products…</p>
         ) : products.length === 0 ? (
           <p className="text-xs text-zinc-500 py-4">
@@ -106,7 +108,7 @@ export function ShopDetails() {
             Barber Ratings
           </h2>
         </div>
-        {!loaded ? (
+        {ratingsState === 'loading' ? (
           <p className="text-xs text-zinc-500 py-4">Loading ratings…</p>
         ) : ratings.length === 0 ? (
           <p className="text-xs text-zinc-500 py-4">

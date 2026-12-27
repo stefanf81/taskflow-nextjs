@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 
 const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8080';
+const MAX_PROXY_BODY_BYTES = 64 * 1024;
 
 /** Hop-by-hop headers that must never be forwarded across proxy boundaries (RFC 9110 §7.6.1). */
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
@@ -14,6 +15,17 @@ const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   'upgrade',
   'host',
   'content-length',
+]);
+
+/** Client-supplied forwarding metadata stripped unless TRUST_PROXY=true. */
+const FORWARDING_REQUEST_HEADERS = new Set([
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-port',
+  'x-forwarded-prefix',
+  'x-forwarded-proto',
+  'x-real-ip',
 ]);
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
@@ -34,23 +46,73 @@ export function getBackendBaseUrl(): string {
   return raw.replace(/\/+$/, '');
 }
 
+export function isTrustedProxyEnabled(): boolean {
+  return process.env.TRUST_PROXY?.trim().toLowerCase() === 'true';
+}
+
+function normalizeProto(raw: string | null | undefined, fallback: string): string {
+  const candidate = raw?.split(',')[0]?.trim().toLowerCase();
+  if (candidate === 'http' || candidate === 'https') {
+    return candidate;
+  }
+  const cleanFallback = fallback.replace(/:$/, '').toLowerCase();
+  return cleanFallback === 'https' ? 'https' : 'http';
+}
+
+function resolvePublicOrigin(request: NextRequest, trustedProxy: boolean): string | null {
+  const host = trustedProxy
+    ? (request.headers.get('x-forwarded-host')?.split(',')[0]?.trim() ??
+      request.headers.get('host')?.trim())
+    : request.headers.get('host')?.trim();
+  if (!host) return null;
+  const proto = normalizeProto(
+    trustedProxy ? request.headers.get('x-forwarded-proto') : null,
+    request.nextUrl.protocol,
+  );
+  return `${proto}://${host}`.toLowerCase();
+}
+
 export function buildForwardHeaders(request: NextRequest): Headers {
+  const trustedProxy = isTrustedProxyEnabled();
+  const publicOrigin = resolvePublicOrigin(request, trustedProxy);
   const headers = new Headers();
+
   request.headers.forEach((value, key) => {
-    if (!HOP_BY_HOP_REQUEST_HEADERS.has(key.toLowerCase())) {
-      headers.append(key, value);
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP_REQUEST_HEADERS.has(lower) || FORWARDING_REQUEST_HEADERS.has(lower)) {
+      return;
     }
+    // Same-origin proxy normalization: when the browser sends a same-origin Origin matching this
+    // Next.js server's own public origin, strip it before forwarding to the backend (whose Host
+    // differs in local/container topologies) so Spring treats it as a same-origin proxied request.
+    // Any truly cross-origin Origin is forwarded verbatim so Spring's CorsFilter rejects it.
+    if (lower === 'origin' && publicOrigin && value.trim().toLowerCase() === publicOrigin) {
+      return;
+    }
+    headers.append(key, value);
   });
 
-  const forwardedHost = request.headers.get('x-forwarded-host') ?? request.headers.get('host');
-  if (forwardedHost) {
-    headers.set('x-forwarded-host', forwardedHost);
+  const forwardedProto = normalizeProto(
+    trustedProxy ? request.headers.get('x-forwarded-proto') : null,
+    request.nextUrl.protocol,
+  );
+  headers.set('x-forwarded-proto', forwardedProto);
+
+  if (trustedProxy) {
+    const forwardedFor = request.headers.get('x-forwarded-for')?.trim();
+    if (forwardedFor) {
+      headers.set('x-forwarded-for', forwardedFor);
+    }
+    const realIp = request.headers.get('x-real-ip')?.trim();
+    if (realIp) {
+      headers.set('x-real-ip', realIp);
+    }
+    const forwardedHost = request.headers.get('x-forwarded-host')?.trim();
+    if (forwardedHost) {
+      headers.set('x-forwarded-host', forwardedHost);
+    }
   }
-  const forwardedProto =
-    request.headers.get('x-forwarded-proto') ?? request.nextUrl.protocol.replace(/:$/, '');
-  if (forwardedProto) {
-    headers.set('x-forwarded-proto', forwardedProto);
-  }
+
   return headers;
 }
 
@@ -82,6 +144,16 @@ export function buildResponseHeaders(
   return headers;
 }
 
+function problemResponse(status: number, title: string): Response {
+  return new Response(JSON.stringify({ type: 'about:blank', title, status }), {
+    status,
+    headers: {
+      'Content-Type': 'application/problem+json',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
 export async function proxyApiRequest(
   request: NextRequest,
   upstreamPath: string,
@@ -91,8 +163,17 @@ export async function proxyApiRequest(
   const method = request.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
 
+  const declaredLength = Number(request.headers.get('content-length') ?? '0');
+  if (hasBody && Number.isFinite(declaredLength) && declaredLength > MAX_PROXY_BODY_BYTES) {
+    return problemResponse(413, 'Payload Too Large');
+  }
+
   try {
     const body = hasBody ? await request.arrayBuffer() : undefined;
+    if (body && body.byteLength > MAX_PROXY_BODY_BYTES) {
+      return problemResponse(413, 'Payload Too Large');
+    }
+
     const upstream = await fetch(targetUrl, {
       method,
       headers: buildForwardHeaders(request),
@@ -122,15 +203,6 @@ export async function proxyApiRequest(
     if (isAbort) {
       return new NextResponse(null, { status: 499 });
     }
-    return NextResponse.json(
-      {
-        title: 'Bad Gateway',
-        status: 502,
-      },
-      {
-        status: 502,
-        headers: { 'Cache-Control': 'no-store' },
-      },
-    );
+    return problemResponse(502, 'Bad Gateway');
   }
 }

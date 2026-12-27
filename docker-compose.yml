@@ -9,6 +9,7 @@ services:
     environment:
       BACKEND_URL: ${BACKEND_URL:-http://host.docker.internal:8080}
       NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     read_only: true
@@ -20,7 +21,9 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # Optional self-contained backend stack (`docker compose --profile full-stack up`)
+  # Optional self-contained backend stack (`BACKEND_URL=http://backend:8080 docker compose --profile full-stack up`)
+  # Uses disposable local opt-outs for prod fail-fast guards (strong admin password, SMTP gateway,
+  # persistent 3072-bit RSA keys, HTTPS-only cookies). Never reuse these defaults in production.
   postgres:
     profiles: ['full-stack']
     image: postgres:19.0-alpine
@@ -54,9 +57,14 @@ services:
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-taskflow}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-taskflow-dev-password}
       SPRING_DATA_REDIS_HOST: redis
-      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:-taskflow-dev-redis}
-      APP_ADMIN_USERNAME: ${APP_ADMIN_USERNAME:-admin}
-      APP_ADMIN_PASSWORD: ${APP_ADMIN_PASSWORD:-admin-password}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-taskflow-dev-redis}
+      SPRING_SECURITY_PASSWORD: ${SPRING_SECURITY_PASSWORD:-admin-password}
+      APP_CORS_ALLOWED_ORIGINS: ${APP_CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      APP_TRUSTED_PROXY_REGEX: ${APP_TRUSTED_PROXY_REGEX:-127\.0\.0\.1|::1|10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|192\.168\..*}
+      APP_REQUIRE_STRONG_ADMIN_PASSWORD: ${APP_REQUIRE_STRONG_ADMIN_PASSWORD:-false}
+      APP_REQUIRE_NOTIFICATION_DELIVERY: ${APP_REQUIRE_NOTIFICATION_DELIVERY:-false}
+      APP_RSA_REQUIRE_PERSISTENT_KEYS: ${APP_RSA_REQUIRE_PERSISTENT_KEYS:-false}
+      APP_COOKIE_SECURE: ${APP_COOKIE_SECURE:-false}
     depends_on:
       postgres:
         condition: service_healthy

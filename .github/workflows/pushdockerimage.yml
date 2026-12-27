@@ -1,35 +1,111 @@
 name: Publish Docker Image
 
+# Manually-triggered release publication workflow matching taskflow-enterprise's promotion model:
+#   1. Validates operator-supplied tag and runs full quality checks (contracts, lint, tests, build).
+#   2. Builds multi-arch prod image and pushes ONLY to a temporary staging tag (:<tag>-scan).
+#   3. Scans the exact pushed digest with Trivy in a separate read-only job (hard gate).
+#   4. Attests build provenance on the scanned digest and promotes that exact digest to :<tag>
+#      (and :latest only for scanned builds from main), then verifies bit-for-bit digest identity.
+
 on:
-  push:
-    branches: [main]
-    tags: ['v*.*.*']
   workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Release tag (defaults to the triggering commit SHA; cannot be latest or *-scan)
+        type: string
+        default: ''
+      skip_scan:
+        description: Skip Trivy gate (never promotes :latest when true)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: publish-docker-${{ github.ref }}
+  group: publish-docker-${{ github.workflow }}
   cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/taskflow-nextjs
 
 jobs:
-  build-and-push:
-    name: Build, Scan, Push & Attest
+  resolve:
+    name: Resolve Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Validate tag and compute image name
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-sha-${COMMIT_SHA:0:12}}"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::image_tag must match [A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
+            exit 1
+          fi
+          if [[ "$tag" == *-scan ]]; then
+            echo "::error::image_tag must not end in '-scan' (reserved for staging)"
+            exit 1
+          fi
+          if [[ "$tag" == "latest" ]]; then
+            echo "::error::image_tag must not be 'latest': main promotions update it automatically"
+            exit 1
+          fi
+          owner="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${owner}/taskflow-nextjs" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  quality:
+    name: Release Quality Gate
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install dependencies (cold)
+        run: npm ci
+
+      - name: Verify contracts, lint, tests & production build
+        run: npm run verify:all
+
+  push-candidate:
+    name: Build & Push Staging Candidate
+    needs: [resolve, quality]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -41,25 +117,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute image tags
-        id: tags
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          SHA: ${{ github.sha }}
-        run: |
-          IMAGE="${IMAGE_NAME,,}"
-          SHORT_SHA="${SHA:0:12}"
-          TAGS="${IMAGE}:sha-${SHORT_SHA}"
-          if [ "$REF_TYPE" = "tag" ]; then
-            TAGS="${TAGS},${IMAGE}:${REF_NAME},${IMAGE}:latest"
-          elif [ "$REF_NAME" = "main" ]; then
-            TAGS="${TAGS},${IMAGE}:latest"
-          fi
-          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push multi-arch prod image
+      - name: Build and push multi-arch candidate to staging tag
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -67,24 +125,107 @@ jobs:
           target: prod
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.tags.outputs.tags }}
+          no-cache: true
+          tags: ${{ needs.resolve.outputs.image }}:${{ needs.resolve.outputs.image_tag }}-scan
           provenance: true
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
-      - name: Scan published digest with Trivy
+  scan:
+    name: Scan Candidate Digest (Trivy)
+    needs: [resolve, push-candidate]
+    if: ${{ !inputs.skip_scan }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      scanned_digest: ${{ steps.record.outputs.digest }}
+    steps:
+      - name: Log in to GHCR (read-only)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan linux/amd64 candidate with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.tags.outputs.image }}@${{ steps.build.outputs.digest }}
+          image-ref: ${{ needs.resolve.outputs.image }}@${{ needs.push-candidate.outputs.digest }}
           format: table
           exit-code: '1'
           ignore-unfixed: true
           severity: CRITICAL,HIGH
 
+      - name: Record verified digest
+        id: record
+        env:
+          DIGEST: ${{ needs.push-candidate.outputs.digest }}
+        run: echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  promote:
+    name: Attest & Promote Verified Digest
+    needs: [resolve, push-candidate, scan]
+    if: ${{ !cancelled() && needs.push-candidate.result == 'success' && (needs.scan.result == 'success' || inputs.skip_scan) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Verify scanned digest matches built digest
+        if: ${{ !inputs.skip_scan }}
+        env:
+          BUILT: ${{ needs.push-candidate.outputs.digest }}
+          SCANNED: ${{ needs.scan.outputs.scanned_digest }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BUILT" || "$BUILT" != "$SCANNED" ]]; then
+            echo "::error::Built digest ($BUILT) does not match scanned digest ($SCANNED)"
+            exit 1
+          fi
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ steps.tags.outputs.image }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: ${{ needs.resolve.outputs.image }}
+          subject-digest: ${{ needs.push-candidate.outputs.digest }}
           push-to-registry: true
+
+      - name: Promote verified digest to release tag(s)
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          TAG: ${{ needs.resolve.outputs.image_tag }}
+          DIGEST: ${{ needs.push-candidate.outputs.digest }}
+          REF: ${{ github.ref }}
+          SKIP_SCAN: ${{ inputs.skip_scan }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" "${IMAGE}@${DIGEST}"
+          promoted="$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [[ "$promoted" != "$DIGEST" ]]; then
+            echo "::error::Promoted tag ${IMAGE}:${TAG} resolved to ${promoted}, expected ${DIGEST}"
+            exit 1
+          fi
+
+          if [[ "$REF" == "refs/heads/main" && "$SKIP_SCAN" != "true" ]]; then
+            docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+            latest="$(docker buildx imagetools inspect "${IMAGE}:latest" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            if [[ "$latest" != "$DIGEST" ]]; then
+              echo "::error::Promoted tag ${IMAGE}:latest resolved to ${latest}, expected ${DIGEST}"
+              exit 1
+            fi
+          fi

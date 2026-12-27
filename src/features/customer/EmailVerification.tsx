@@ -38,7 +38,7 @@ export function EmailVerification() {
     setResending(true);
     try {
       await authApi.resendVerificationCode();
-      setSuccessMessage('A fresh verification code has been emailed to you.');
+      setSuccessMessage('A new short code is on its way. Your recovery code is unchanged.');
     } catch (err) {
       setErrorMessage(extractApiError(err, 'Could not resend the code right now.'));
     } finally {
@@ -55,8 +55,8 @@ export function EmailVerification() {
         <div>
           <h2 className="text-lg font-black uppercase text-white">Verify Your Email Address</h2>
           <p className="text-xs sm:text-sm text-zinc-400 mt-1">
-            Enter the 6-digit code sent to your registration email to view and manage your
-            appointments.
+            Enter the 6-digit code from our email. If the short code no longer works, use the
+            16-character recovery code from your first registration email.
           </p>
         </div>
       </div>
@@ -70,19 +70,19 @@ export function EmailVerification() {
             htmlFor="verify-code"
             className="block text-xs font-bold uppercase tracking-wider text-zinc-400 mb-1.5"
           >
-            Verification Code
+            Verification or Recovery Code
           </label>
           <input
             id="verify-code"
             type="text"
-            inputMode="numeric"
+            inputMode="text"
             autoComplete="one-time-code"
             required
-            maxLength={6}
+            maxLength={16}
             value={code}
             onChange={(e) => setCode(e.target.value)}
-            placeholder="123456"
-            className="form-control w-full font-mono tracking-widest text-center text-lg"
+            placeholder="6-digit or 16-character code"
+            className="form-control w-full font-mono tracking-widest text-center text-base"
           />
         </div>
 
@@ -90,7 +90,7 @@ export function EmailVerification() {
           <Button type="submit" disabled={submitting}>
             {submitting ? 'Verifying…' : 'Verify Email'}
           </Button>
-          <Button variant="secondary" onClick={handleResend} disabled={resending}>
+          <Button variant="secondary" onClick={() => void handleResend()} disabled={resending}>
             {resending ? 'Sending…' : 'Resend Code'}
           </Button>
         </div>

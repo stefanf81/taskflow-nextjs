@@ -17,13 +17,29 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+export type SessionChangeKind = 'started' | 'ended';
 type UnauthorizedListener = () => void;
+type SessionRenewedListener = (session: LoginResponse) => void;
+type SessionChangedListener = (kind: SessionChangeKind) => void;
+
+/**
+ * Raised when a sign-in or sign-out overtook an in-flight session renewal so stale cookies or
+ * principals never overwrite the newer session state.
+ */
+export class SessionChangedError extends Error {
+  constructor() {
+    super('The session changed while it was being renewed.');
+    this.name = 'SessionChangedError';
+  }
+}
 
 class SessionCoordinator {
   epoch = 0;
   renewals = 0;
-  private inflightRenewal: Promise<LoginResponse> | null = null;
+  private inflightRenewal: { epoch: number; promise: Promise<LoginResponse> } | null = null;
   private unauthorizedListeners = new Set<UnauthorizedListener>();
+  private sessionRenewedListeners = new Set<SessionRenewedListener>();
+  private sessionChangedListeners = new Set<SessionChangedListener>();
 
   bumpEpoch(): void {
     this.epoch += 1;
@@ -37,33 +53,84 @@ class SessionCoordinator {
     };
   }
 
+  onSessionRenewed(listener: SessionRenewedListener): () => void {
+    this.sessionRenewedListeners.add(listener);
+    return () => {
+      this.sessionRenewedListeners.delete(listener);
+    };
+  }
+
+  onSessionChanged(listener: SessionChangedListener): () => void {
+    this.sessionChangedListeners.add(listener);
+    return () => {
+      this.sessionChangedListeners.delete(listener);
+    };
+  }
+
   notifyUnauthorized(): void {
     for (const listener of this.unauthorizedListeners) {
       listener();
     }
   }
 
+  notifySessionChanged(kind: SessionChangeKind): void {
+    for (const listener of this.sessionChangedListeners) {
+      listener(kind);
+    }
+  }
+
+  private notifySessionRenewed(session: LoginResponse): void {
+    for (const listener of this.sessionRenewedListeners) {
+      listener(session);
+    }
+  }
+
   async renewSession(): Promise<LoginResponse> {
-    if (this.inflightRenewal) {
-      return this.inflightRenewal;
+    if (this.inflightRenewal && this.inflightRenewal.epoch === this.epoch) {
+      return this.inflightRenewal.promise;
     }
     const startedUnder = this.epoch;
     const promise = (async () => {
-      const raw = await executeFetch('/api/v1/auth/refresh', {
-        method: 'POST',
-        isPublic: true,
-      });
-      const parsed = parseResponse(loginResponseSchema, raw, 'POST /api/v1/auth/refresh');
-      if (this.epoch === startedUnder) {
-        this.renewals += 1;
+      let raw: unknown;
+      try {
+        raw = await executeFetch('/api/v1/auth/refresh', {
+          method: 'POST',
+          isPublic: true,
+        });
+      } catch (err) {
+        // Recover once from a missing or rotated XSRF cookie before giving up.
+        if (err instanceof ApiError && err.status === 403 && this.epoch === startedUnder) {
+          await executeFetch('/api/v1/auth/csrf', {
+            method: 'GET',
+            isPublic: true,
+          });
+          if (this.epoch !== startedUnder) {
+            throw new SessionChangedError();
+          }
+          raw = await executeFetch('/api/v1/auth/refresh', {
+            method: 'POST',
+            isPublic: true,
+          });
+        } else {
+          throw err;
+        }
       }
+
+      if (this.epoch !== startedUnder) {
+        throw new SessionChangedError();
+      }
+      const parsed = parseResponse(loginResponseSchema, raw, 'POST /api/v1/auth/refresh');
+      this.renewals += 1;
+      this.notifySessionRenewed(parsed);
       return parsed;
     })();
-    this.inflightRenewal = promise;
+
+    const entry = { epoch: startedUnder, promise };
+    this.inflightRenewal = entry;
     try {
       return await promise;
     } finally {
-      if (this.inflightRenewal === promise) {
+      if (this.inflightRenewal === entry) {
         this.inflightRenewal = null;
       }
     }
@@ -175,7 +242,9 @@ export async function apiRequest<T = unknown>(
       try {
         await sessionCoordinator.renewSession();
       } catch (renewalErr) {
-        if (!sessionUnchanged()) throw err;
+        if (renewalErr instanceof SessionChangedError || !sessionUnchanged()) {
+          throw err;
+        }
         if (renewalErr instanceof ApiError && renewalErr.status === 401) {
           sessionCoordinator.notifyUnauthorized();
           throw err;

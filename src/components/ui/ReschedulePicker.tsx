@@ -29,6 +29,15 @@ interface ReschedulePickerProps {
   onCancel: () => void;
 }
 
+type AvailabilityStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+interface AvailabilityState {
+  key: string;
+  status: AvailabilityStatus;
+  busy: string[];
+  error: string | null;
+}
+
 export function ReschedulePicker({
   publicId,
   guestEmail,
@@ -43,11 +52,13 @@ export function ReschedulePicker({
   const [dayCount, setDayCount] = useState(RESCHEDULE_DAY_COUNT);
   const [selectedDate, setSelectedDate] = useState(currentDate);
   const [selectedTime, setSelectedTime] = useState('');
-  const [busySlotsState, setBusySlotsState] = useState<{
-    key: string;
-    busy: string[];
-    error: string | null;
-  }>({ key: '', busy: [], error: null });
+  const [retryTick, setRetryTick] = useState(0);
+  const [availability, setAvailability] = useState<AvailabilityState>({
+    key: '',
+    status: 'idle',
+    busy: [],
+    error: null,
+  });
 
   const dates = useMemo(
     () => rescheduleDates(now, rules, DEFAULT_TIME_SLOTS, dayCount, currentDate),
@@ -61,7 +72,7 @@ export function ReschedulePicker({
 
   const requestKey =
     activeDate && (guestEmail === undefined || guestEmail.trim().length > 0)
-      ? `${publicId}|${guestEmail?.trim() ?? ''}|${activeDate}`
+      ? `${publicId}|${guestEmail?.trim() ?? ''}|${activeDate}|${retryTick}`
       : '';
 
   useEffect(() => {
@@ -85,13 +96,14 @@ export function ReschedulePicker({
     request
       .then((busy) => {
         if (!controller.signal.aborted) {
-          setBusySlotsState({ key: requestKey, busy, error: null });
+          setAvailability({ key: requestKey, status: 'ready', busy, error: null });
         }
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
-          setBusySlotsState({
+          setAvailability({
             key: requestKey,
+            status: 'error',
             busy: [],
             error: extractApiError(err, 'Could not check availability for this date.'),
           });
@@ -101,13 +113,19 @@ export function ReschedulePicker({
     return () => controller.abort();
   }, [requestKey, publicId, guestEmail, activeDate]);
 
-  const loadingSlots = Boolean(requestKey) && busySlotsState.key !== requestKey;
-  const slotsError = busySlotsState.key === requestKey ? busySlotsState.error : null;
+  const isCurrent = availability.key === requestKey;
+  const status: AvailabilityStatus = !requestKey
+    ? 'idle'
+    : isCurrent
+      ? availability.status
+      : 'loading';
+  const slotsError = status === 'error' ? availability.error : null;
 
+  // Never compute selectable slots when availability failed or is still loading.
   const availableSlots = useMemo(() => {
-    const busy = busySlotsState.key === requestKey ? busySlotsState.busy : [];
-    return activeDate ? openSlotsOn(activeDate, now, rules, DEFAULT_TIME_SLOTS, busy) : [];
-  }, [activeDate, now, rules, busySlotsState, requestKey]);
+    if (status !== 'ready' || !activeDate) return [];
+    return openSlotsOn(activeDate, now, rules, DEFAULT_TIME_SLOTS, availability.busy);
+  }, [status, activeDate, now, rules, availability.busy]);
 
   const effectiveTime = availableSlots.includes(selectedTime) ? selectedTime : '';
   const isUnchanged = activeDate === currentDate && effectiveTime === currentTime;
@@ -124,7 +142,18 @@ export function ReschedulePicker({
       </div>
 
       {errorMessage ? <Alert tone="error">{errorMessage}</Alert> : null}
-      {slotsError ? <Alert tone="error">{slotsError}</Alert> : null}
+      {slotsError ? (
+        <Alert
+          tone="error"
+          action={
+            <Button variant="secondary" size="sm" onClick={() => setRetryTick((n) => n + 1)}>
+              Retry
+            </Button>
+          }
+        >
+          {slotsError}
+        </Alert>
+      ) : null}
 
       <div className="grid grid-cols-4 sm:grid-cols-7 gap-2">
         {dates.map((dateStr) => {
@@ -164,8 +193,12 @@ export function ReschedulePicker({
       ) : null}
 
       <div>
-        {loadingSlots ? (
+        {status === 'loading' ? (
           <p className="text-xs text-zinc-400 py-2">Checking available times…</p>
+        ) : status === 'error' ? (
+          <p className="text-xs text-zinc-400 py-2">
+            Availability could not be verified. Retry before choosing a time.
+          </p>
         ) : availableSlots.length === 0 ? (
           <p className="text-xs text-zinc-400 py-2">
             No open time slots on this date. Try another day.
@@ -197,7 +230,9 @@ export function ReschedulePicker({
         <Button
           variant="primary"
           size="sm"
-          disabled={!activeDate || !effectiveTime || isUnchanged || isSubmitting}
+          disabled={
+            status !== 'ready' || !activeDate || !effectiveTime || isUnchanged || isSubmitting
+          }
           onClick={() => onConfirm(activeDate, effectiveTime)}
         >
           {isSubmitting ? 'Saving…' : 'Confirm Reschedule'}

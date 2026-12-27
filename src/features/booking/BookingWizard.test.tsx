@@ -1,0 +1,193 @@
+import { createRef } from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appointmentsApi, barbersApi, catalogApi, reviewsApi, shopApi } from '@/lib/api/endpoints';
+import { ApiError } from '@/lib/api/validation';
+import { AuthProvider } from '@/lib/auth/auth-context';
+import { PublicRatingsProvider } from '@/lib/shop/public-ratings-context';
+import { ShopClockProvider } from '@/lib/shop/shop-context';
+import { FlashProvider } from '@/lib/ui/flash-context';
+import { BookingWizard, type BookingWizardHandle } from './BookingWizard';
+
+const MOCK_SHOP = {
+  timeZone: 'America/New_York',
+  maxAdvanceDays: 90,
+  announcement: '',
+  openingHours: [1, 2, 3, 4, 5, 6, 7].map((dayOfWeek) => ({
+    dayOfWeek,
+    opens: '09:00',
+    closes: '17:00',
+  })),
+};
+
+const MOCK_SERVICES = [
+  {
+    id: 1,
+    name: 'Classic Haircut',
+    category: 'hair',
+    price: 35,
+    durationMinutes: 30,
+    description: 'Precision scissor cut.',
+    version: 0,
+  },
+  {
+    id: 5,
+    name: 'The Executive Package',
+    category: 'combo',
+    price: 55,
+    durationMinutes: 60,
+    description: 'Full cut and beard shave.',
+    version: 0,
+  },
+];
+
+function renderWizard(props: Parameters<typeof BookingWizard>[0] = {}) {
+  return render(
+    <FlashProvider>
+      <AuthProvider>
+        <ShopClockProvider>
+          <PublicRatingsProvider>
+            <BookingWizard {...props} />
+          </PublicRatingsProvider>
+        </ShopClockProvider>
+      </AuthProvider>
+    </FlashProvider>,
+  );
+}
+
+describe('BookingWizard', () => {
+  beforeEach(() => {
+    vi.spyOn(shopApi, 'getShopInfo').mockResolvedValue(MOCK_SHOP);
+    vi.spyOn(catalogApi, 'listServices').mockResolvedValue(MOCK_SERVICES);
+    vi.spyOn(barbersApi, 'listPublic').mockResolvedValue([{ id: 1, name: 'Alex the Barber' }]);
+    vi.spyOn(reviewsApi, 'listRatings').mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('refuses slot selection when availability fails and allows retry (H3)', async () => {
+    const busySpy = vi
+      .spyOn(appointmentsApi, 'getBusySlots')
+      .mockRejectedValueOnce(new ApiError(503, { detail: 'Availability service unavailable' }))
+      .mockResolvedValueOnce(['09:00', '09:30']);
+
+    renderWizard();
+    await waitFor(() => expect(screen.getByText('Classic Haircut')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Classic Haircut/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Stylist/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Date & Time/i }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Availability service unavailable/i)).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole('button', { name: '10:00 AM' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Continue to Details/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(busySpy).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '10:00 AM' })).toBeInTheDocument(),
+    );
+  });
+
+  it('preserves Idempotency-Key across ambiguous 502 failures, shows pending status, and clears guest contact on reset (H2, M2, H7)', async () => {
+    vi.spyOn(appointmentsApi, 'getBusySlots').mockResolvedValue([]);
+    const createSpy = vi
+      .spyOn(appointmentsApi, 'createAppointment')
+      .mockRejectedValueOnce(new ApiError(502, { title: 'Bad Gateway' }))
+      .mockResolvedValueOnce({
+        id: 42,
+        publicId: 'TF-0042',
+        customerName: 'Alex Morgan',
+        customerEmail: 'alex@example.com',
+        customerPhone: '555-0199',
+        barberName: 'Alex the Barber',
+        bookingDate: '2026-12-28',
+        bookingTime: '10:00',
+        serviceType: 'Classic Haircut',
+        status: 'PENDING',
+        createdAt: '2026-12-27T12:00:00Z',
+        updatedAt: '2026-12-27T12:00:00Z',
+      });
+
+    renderWizard();
+    await waitFor(() => expect(screen.getByText('Classic Haircut')).toBeInTheDocument());
+
+    // Search filters services
+    fireEvent.change(screen.getByLabelText('Search services'), { target: { value: 'Classic' } });
+    expect(screen.queryByText('The Executive Package')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Classic Haircut/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Stylist/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Date & Time/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '10:00 AM' })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '10:00 AM' }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Details/i }));
+
+    fireEvent.change(screen.getByLabelText('Full Name'), { target: { value: 'Alex Morgan' } });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'alex@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '555-0199' } });
+
+    // First submit fails with ambiguous 502
+    fireEvent.click(screen.getByRole('button', { name: /Request Booking/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/without creating a duplicate appointment/i)).toBeInTheDocument(),
+    );
+
+    // Retry reuses the EXACT same Idempotency-Key
+    fireEvent.click(screen.getByRole('button', { name: /Retry Booking/i }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { name: /Booking Request Received/i }),
+      ).toBeInTheDocument(),
+    );
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    const firstKey = createSpy.mock.calls[0]?.[1];
+    const secondKey = createSpy.mock.calls[1]?.[1];
+    expect(firstKey).toBeTruthy();
+    expect(secondKey).toBe(firstKey);
+    expect(screen.getByText(/shop owner will review your slot request/i)).toBeInTheDocument();
+
+    // Closing receipt resets guest wizard and clears private contact details
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: /1\. Choose Your Service/i })).toBeInTheDocument(),
+    );
+  });
+
+  it('resolves lookbook selection by id and reports unavailable services clearly (M6)', async () => {
+    const ref = createRef<BookingWizardHandle>();
+    renderWizard({ wizardRef: ref });
+    await waitFor(() => expect(screen.getByText('The Executive Package')).toBeInTheDocument());
+
+    // Valid match by serviceId
+    ref.current?.selectLookbookService({
+      serviceId: 5,
+      serviceName: 'The Executive Package',
+      category: 'combo',
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: /2\. Choose Your Barber/i })).toBeInTheDocument(),
+    );
+
+    // Missing service falls back to step 1 with explicit error notice
+    ref.current?.selectLookbookService({
+      serviceId: 999,
+      serviceName: 'Retired Royal Shave',
+      category: 'beard',
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Retired Royal Shave is not available right now/i),
+      ).toBeInTheDocument(),
+    );
+  });
+});

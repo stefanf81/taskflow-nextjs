@@ -70,6 +70,38 @@ describe('http-client', () => {
     ).rejects.toBeInstanceOf(ApiError);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('recovers from 403 on refresh by fetching CSRF token once and notifies session renewal listeners', async () => {
+    document.cookie = 'taskflow_session=1; path=/';
+    const renewed = vi.fn();
+    const off = sessionCoordinator.onSessionRenewed(renewed);
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Expired' }, 401))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'CSRF missing' }, 403))
+      .mockImplementationOnce(async () => {
+        document.cookie = 'XSRF-TOKEN=refetched-token; path=/';
+        return new Response(null, { status: 204 });
+      })
+      .mockResolvedValueOnce(
+        jsonResponse({ username: 'alice@example.com', role: 'ROLE_CUSTOMER', emailVerified: true }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    try {
+      const res = await apiRequest('/api/v1/customer/appointments', { method: 'GET' });
+      expect(res).toEqual({ ok: true });
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+      expect(renewed).toHaveBeenCalledWith({
+        username: 'alice@example.com',
+        role: 'ROLE_CUSTOMER',
+        emailVerified: true,
+      });
+    } finally {
+      off();
+    }
+  });
 });
 
 describe('extractApiError', () => {
