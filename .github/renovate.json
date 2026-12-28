@@ -75,6 +75,11 @@
       "pinDigests": true
     },
     {
+      "description": "Lock file maintenance has no release timestamp to compare against minimumReleaseAge",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
       "description": "Group Next.js + ESLint Next config updates together",
       "matchPackageNames": ["next", "eslint-config-next"],
       "groupName": "Next.js"
