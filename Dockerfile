@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM --platform=$BUILDPLATFORM node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS deps
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS deps
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -23,9 +23,9 @@ RUN --mount=type=cache,target=/app/.next/cache \
  && rm -rf /app/.next/standalone/node_modules/sharp \
            /app/.next/standalone/node_modules/@img
 
-# Shared hardened runtime stage: Google Distroless Node.js 24 (no shell, no package manager,
+# Shared hardened runtime stage: Google Distroless Node.js 26 (no shell, no package manager,
 # no npm/corepack/yarn). Application files stay root-owned (read-only to UID 65532).
-FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:5fdb66b60fd1637afb585b529db7d4a3c58df77d6deecae93e6fb918844497fe AS runtime
+FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1999add58ac3e8267655ac284abb7a518edd4bc39c2d41fa77beb50844421661 AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
