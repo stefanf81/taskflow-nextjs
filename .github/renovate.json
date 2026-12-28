@@ -85,6 +85,13 @@
       "groupName": "React"
     },
     {
+      "description": "Keep packageManager aligned with Node 26 bundled npm 11.x across local dev, CI, Docker, and Renovate",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["packageManager"],
+      "matchPackageNames": ["npm"],
+      "allowedVersions": "<12"
+    },
+    {
       "description": "Never automerge Renovate image updates",
       "matchPackageNames": ["ghcr.io/renovatebot/renovate"],
       "groupName": "Renovate image",

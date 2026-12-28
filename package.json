@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "TaskFlow Barbershop Booking Platform — Next.js App Router Frontend",
-  "packageManager": "npm@12.2.3",
+  "packageManager": "npm@11.21.3",
   "workspaces": [
     "packages/domain",
     "packages/schemas",
@@ -54,7 +54,7 @@
     "postcss": "^8.5.35",
     "prettier": "^3.9.9",
     "tailwindcss": "^4.3.5",
-    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^5.1.2"
   },
   "allowScripts": {
