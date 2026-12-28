@@ -1,0 +1,175 @@
+name: Sync Upstream Contracts & Track Angular Drift
+
+# Checks stefanf81/taskflow-enterprise main against contracts/UPSTREAM_COMMIT:
+#   - If api/openapi.json or shared/* changed: runs scripts/sync-contracts.mjs + theme:build
+#     and opens/updates a PR (using RENOVATE_TOKEN so CI runs on the PR).
+#   - If frontend/src/* changed: lists the Angular commits & affected feature paths in the PR
+#     body (or in a tracking issue when only Angular changed) so UI parity stays visible.
+
+on:
+  schedule:
+    # Fires daily at 22:30 UTC (staggered from CI, Security, Gitleaks, and Renovate).
+    - cron: '30 22 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Check & Sync Upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Compare against taskflow-enterprise main
+        id: check
+        run: |
+          set -euo pipefail
+          old_sha="$(tr -d '[:space:]' < contracts/UPSTREAM_COMMIT)"
+          upstream="${RUNNER_TEMP}/taskflow-enterprise"
+          rm -rf "$upstream"
+          git clone --quiet --branch main --single-branch \
+            https://github.com/stefanf81/taskflow-enterprise.git "$upstream"
+          new_sha="$(git -C "$upstream" rev-parse HEAD)"
+
+          echo "old_sha=${old_sha}" >> "$GITHUB_OUTPUT"
+          echo "new_sha=${new_sha}" >> "$GITHUB_OUTPUT"
+          echo "upstream_dir=${upstream}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$old_sha" == "$new_sha" ]]; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "### ✅ Already in sync with \`taskflow-enterprise@${new_sha:0:8}\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+
+          contract_commits="$(git -C "$upstream" log --oneline "${old_sha}..${new_sha}" -- api/openapi.json shared/ || true)"
+          angular_commits="$(git -C "$upstream" log --oneline "${old_sha}..${new_sha}" -- frontend/src/ || true)"
+          angular_files="$(git -C "$upstream" diff --name-only "${old_sha}..${new_sha}" -- frontend/src/app/features/ frontend/src/component-map.json || true)"
+
+          if [[ -n "$contract_commits" ]]; then
+            echo "contracts_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "contracts_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ -n "$angular_commits" ]]; then
+            echo "angular_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "angular_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          {
+            echo "## Upstream sync: \`stefanf81/taskflow-enterprise\`"
+            echo
+            echo "- Previous pinned commit: \`${old_sha:0:8}\`"
+            echo "- Latest \`main\` commit: \`${new_sha:0:8}\`"
+            echo "- Compare: https://github.com/stefanf81/taskflow-enterprise/compare/${old_sha}...${new_sha}"
+            echo
+            if [[ -n "$contract_commits" ]]; then
+              echo "### Contract changes (\`api/openapi.json\`, \`shared/*\`)"
+              echo '```text'
+              printf '%s\n' "$contract_commits"
+              echo '```'
+              echo
+            fi
+            if [[ -n "$angular_commits" ]]; then
+              echo "### Angular frontend changes (\`frontend/src/*\`) — review for Next.js parity"
+              echo '```text'
+              printf '%s\n' "$angular_commits"
+              echo '```'
+              if [[ -n "$angular_files" ]]; then
+                echo
+                echo "Affected feature files:"
+                echo '```text'
+                printf '%s\n' "$angular_files"
+                echo '```'
+              fi
+            fi
+          } > "${RUNNER_TEMP}/sync-report.md"
+
+          cat "${RUNNER_TEMP}/sync-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sync vendored contracts and regenerate theme
+        if: steps.check.outputs.contracts_changed == 'true'
+        env:
+          TASKFLOW_UPSTREAM_DIR: ${{ steps.check.outputs.upstream_dir }}
+        run: |
+          set -euo pipefail
+          npm run contract:sync
+          npm run theme:build
+          npm run contract:check
+
+      - name: Open or update contract sync PR
+        if: steps.check.outputs.contracts_changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+          REPO: ${{ github.repository }}
+          NEW_SHA: ${{ steps.check.outputs.new_sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::RENOVATE_TOKEN is not set; skipping automatic PR creation."
+            exit 0
+          fi
+
+          if git diff --quiet && [[ -z "$(git ls-files --others --exclude-standard)" ]]; then
+            echo "No vendored file changes to commit."
+            exit 0
+          fi
+
+          branch="sync/upstream-contracts"
+          git config user.name "stefanf81"
+          git config user.email "17823566+stefanf81@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add contracts/ packages/ src/theme/tokens.generated.css
+          git commit -m "chore(sync): update vendored contracts to taskflow-enterprise@${NEW_SHA:0:8}"
+
+          auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            push --force-with-lease origin "HEAD:refs/heads/${branch}"
+
+          title="chore(sync): upstream taskflow-enterprise@${NEW_SHA:0:8}"
+          existing="$(gh pr list --repo "$REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            gh pr edit "$existing" --repo "$REPO" --title "$title" --body-file "${RUNNER_TEMP}/sync-report.md"
+          else
+            gh pr create --repo "$REPO" --base main --head "$branch" --title "$title" --body-file "${RUNNER_TEMP}/sync-report.md"
+          fi
+
+      - name: Track Angular-only drift in an issue
+        if: steps.check.outputs.contracts_changed == 'false' && steps.check.outputs.angular_changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+          REPO: ${{ github.repository }}
+          NEW_SHA: ${{ steps.check.outputs.new_sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::RENOVATE_TOKEN is not set; skipping Angular drift issue update."
+            exit 0
+          fi
+
+          title="Upstream Angular drift tracker"
+          existing="$(gh issue list --repo "$REPO" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            gh issue edit "$existing" --repo "$REPO" --body-file "${RUNNER_TEMP}/sync-report.md"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body-file "${RUNNER_TEMP}/sync-report.md"
+          fi
