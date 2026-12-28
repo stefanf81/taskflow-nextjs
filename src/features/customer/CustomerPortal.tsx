@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { isCustomerCancellable } from '@taskflow/domain';
 import type { AppointmentItem } from '@/types/api';
 import { appointmentsApi } from '@/lib/api/endpoints';
+import { SessionChangedError } from '@/lib/api/http-client';
 import { extractApiError } from '@/lib/api/validation';
 import { useAuth } from '@/lib/auth/auth-context';
 import { downloadTextFile, ICS_MIME_TYPE } from '@/lib/download';
@@ -13,6 +14,7 @@ import { formatLocalDate, formatTime12Hour } from '@/lib/time-utils';
 import { useFlash } from '@/lib/ui/flash-context';
 import { Alert } from '@/components/ui/Alert';
 import { Button, ButtonLink } from '@/components/ui/Button';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Icon } from '@/components/ui/Icon';
 import { calendarIcon } from '@/components/ui/icons/calendar';
@@ -45,10 +47,20 @@ export function CustomerPortal() {
   const [totalPages, setTotalPages] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
+  const [confirmCancelItem, setConfirmCancelItem] = useState<AppointmentItem | null>(null);
   const [reschedulingId, setReschedulingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const setItemBusy = useCallback((id: string, busy: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
 
   const loadAppointments = useCallback(
     async (targetPage = page) => {
@@ -102,21 +114,23 @@ export function CustomerPortal() {
 
   async function handleCancel(item: AppointmentItem) {
     setActionError(null);
-    setBusyId(item.publicId);
+    setItemBusy(item.publicId, true);
     try {
       await appointmentsApi.cancelCustomerAppointment(item.publicId);
+      setConfirmCancelItem(null);
       setSuccessMessage(`Appointment ${item.publicId} has been cancelled.`);
       await loadAppointments(page);
     } catch (err) {
+      if (err instanceof SessionChangedError) return;
       setActionError(extractApiError(err, 'Could not cancel this appointment.'));
     } finally {
-      setBusyId(null);
+      setItemBusy(item.publicId, false);
     }
   }
 
   async function handleReschedule(item: AppointmentItem, bookingDate: string, bookingTime: string) {
     setActionError(null);
-    setBusyId(item.publicId);
+    setItemBusy(item.publicId, true);
     try {
       const updated = await appointmentsApi.customerReschedule(item.publicId, {
         bookingDate,
@@ -128,9 +142,10 @@ export function CustomerPortal() {
       );
       await loadAppointments(page);
     } catch (err) {
+      if (err instanceof SessionChangedError) return;
       setActionError(extractApiError(err, 'Could not reschedule this appointment.'));
     } finally {
-      setBusyId(null);
+      setItemBusy(item.publicId, false);
     }
   }
 
@@ -143,6 +158,7 @@ export function CustomerPortal() {
         setActionError('Could not start calendar download in this browser.');
       }
     } catch (err) {
+      if (err instanceof SessionChangedError) return;
       setActionError(extractApiError(err, 'Could not download the calendar file.'));
     }
   }
@@ -154,7 +170,9 @@ export function CustomerPortal() {
         title="My Appointments"
         subtitle="View, reschedule, or manage your upcoming barbershop bookings"
       >
-        <ButtonLink href="/customer/book">Book Another Appointment</ButtonLink>
+        {emailVerified ? (
+          <ButtonLink href="/customer/book">Book Another Appointment</ButtonLink>
+        ) : null}
         <Button
           variant="danger"
           className="btn-logout"
@@ -216,7 +234,7 @@ export function CustomerPortal() {
               {appointments.map((item) => {
                 const cancellable = isCustomerCancellable(item, now);
                 const exportable = isCalendarExportable(item.status);
-                const isBusy = busyId === item.publicId;
+                const isBusy = busyIds.has(item.publicId);
                 const isRescheduling = reschedulingId === item.publicId;
 
                 return (
@@ -280,7 +298,7 @@ export function CustomerPortal() {
                               variant="danger"
                               size="sm"
                               disabled={isBusy}
-                              onClick={() => void handleCancel(item)}
+                              onClick={() => setConfirmCancelItem(item)}
                             >
                               {isBusy ? 'Cancelling…' : 'Cancel'}
                             </Button>
@@ -330,6 +348,17 @@ export function CustomerPortal() {
           )}
         </div>
       )}
+
+      {confirmCancelItem ? (
+        <ConfirmDialog
+          title="Cancel Appointment"
+          description={`Cancel your ${confirmCancelItem.serviceType} appointment (${confirmCancelItem.publicId}) on ${formatLocalDate(confirmCancelItem.bookingDate)} at ${formatTime12Hour(confirmCancelItem.bookingTime)}? This cannot be undone.`}
+          confirmLabel="Cancel Appointment"
+          busy={busyIds.has(confirmCancelItem.publicId)}
+          onConfirm={() => void handleCancel(confirmCancelItem)}
+          onCancel={() => setConfirmCancelItem(null)}
+        />
+      ) : null}
     </main>
   );
 }

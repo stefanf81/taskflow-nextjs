@@ -64,11 +64,15 @@ export function AuthModal({ notice = null, onClose, onLoginSuccess }: AuthModalP
         phone: phone.trim(),
         password,
       });
-      setSuccessMessage('Account created! Signing you in…');
-      const res = await login(normalizedEmail, password);
-      onLoginSuccess(res);
+      // Backend returns the same neutral response for a new or already-verified address (ADR-025).
+      setMode('login');
+      setUsername(normalizedEmail);
+      setPassword('');
+      setSuccessMessage(
+        'Registration received. If this email is new, check your inbox for a verification code, then sign in below.',
+      );
     } catch (err) {
-      setErrorMessage(extractApiError(err, 'Could not create your account. Please try again.'));
+      setErrorMessage(extractApiError(err, 'Could not submit registration. Please try again.'));
     } finally {
       setSubmitting(false);
     }

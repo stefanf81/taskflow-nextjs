@@ -7,11 +7,88 @@
     "abandonments:recommended",
     ":maintainLockFilesWeekly"
   ],
+  "customManagers": [
+    {
+      "description": "Update the Renovate image tag and digest together in ci.yml and renovate.yml",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/(ci|renovate)\\.yml$/"],
+      "matchStrings": [
+        "# renovate-image: tracked by the dedicated regex manager in \\.github/renovate\\.json\\s+RENOVATEBOT_VERSION: '(?<currentValue>[^@']+)@(?<currentDigest>sha256:[a-f0-9]{64})'"
+      ],
+      "depNameTemplate": "ghcr.io/renovatebot/renovate",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "Update the actionlint image tag and digest together in ci.yml",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": [
+        "# actionlint-image: tracked by the dedicated regex manager in \\.github/renovate\\.json\\s+ACTIONLINT_IMAGE: 'rhysd/actionlint:(?<currentValue>[^@']+)@(?<currentDigest>sha256:[a-f0-9]{64})'"
+      ],
+      "depNameTemplate": "rhysd/actionlint",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "Update the zizmor image tag and digest together in ci.yml",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": [
+        "# zizmor-image: tracked by the dedicated regex manager in \\.github/renovate\\.json\\s+ZIZMOR_IMAGE: 'ghcr\\.io/zizmorcore/zizmor:(?<currentValue>[^@']+)@(?<currentDigest>sha256:[a-f0-9]{64})'"
+      ],
+      "depNameTemplate": "ghcr.io/zizmorcore/zizmor",
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "branchPrefix": "renovate/",
+  "rebaseWhen": "auto",
+  "schedule": ["on monday"],
+  "updateNotScheduled": false,
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "labels": ["dependencies"],
+  "gitAuthor": "stefanf81 <17823566+stefanf81@users.noreply.github.com>",
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 10,
+  "internalChecksFilter": "strict",
+  "branchConcurrentLimit": 10,
+  "postUpdateOptions": ["npmDedupe"],
   "minimumReleaseAge": "3 days",
+  "vulnerabilityAlerts": {
+    "labels": ["security", "dependencies"],
+    "minimumReleaseAge": null
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": false,
+    "schedule": ["on monday"]
+  },
   "packageRules": [
     {
+      "description": "Never touch vendored TaskFlow contract packages; sync them via scripts/sync-contracts.mjs",
+      "matchFileNames": ["packages/**", "contracts/**"],
+      "enabled": false
+    },
+    {
+      "description": "Pin all GitHub Actions to full commit SHAs",
       "matchManagers": ["github-actions"],
       "pinDigests": true
+    },
+    {
+      "description": "Group Next.js + ESLint Next config updates together",
+      "matchPackageNames": ["next", "eslint-config-next"],
+      "groupName": "Next.js"
+    },
+    {
+      "description": "Group React + React DOM + types together",
+      "matchPackageNames": ["react", "react-dom", "@types/react", "@types/react-dom"],
+      "groupName": "React"
+    },
+    {
+      "description": "Never automerge Renovate image updates",
+      "matchPackageNames": ["ghcr.io/renovatebot/renovate"],
+      "groupName": "Renovate image",
+      "automerge": false
     }
   ]
 }

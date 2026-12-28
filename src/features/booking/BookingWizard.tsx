@@ -66,13 +66,14 @@ interface BookingWizardProps {
 
 export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: BookingWizardProps) {
   const { now, rules } = useShopClock();
-  const { username } = useAuth();
+  const { username, emailVerified } = useAuth();
   const { ratings, ratingsState } = usePublicRatings();
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [servicesState, setServicesState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [barbers, setBarbers] = useState<PublicBarber[]>([]);
+  const [barbersState, setBarbersState] = useState<'loading' | 'ready' | 'error'>('loading');
 
   const [category, setCategory] = useState(ALL_CATEGORIES);
   const [serviceSearch, setServiceSearch] = useState('');
@@ -91,9 +92,10 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
 
   const {
     submitting,
-    emailVerificationRequired,
+    needsEmailVerificationFor,
     emailCode,
     setEmailCode,
+    unconfirmedAttempt,
     unconfirmedWarning,
     errorMessage,
     setErrorMessage,
@@ -101,12 +103,15 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
     setSuccessMessage,
     receipt,
     submitBooking,
+    retryUnconfirmed,
+    discardUnconfirmed,
     resetSubmission,
   } = useBookingSubmission(onBooked);
 
   // Load catalog and public barbers
   const loadCatalogAndBarbers = useCallback((signal?: AbortSignal) => {
     setServicesState('loading');
+    setBarbersState('loading');
     catalogApi
       .listServices(signal)
       .then((items) => {
@@ -121,9 +126,13 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
     barbersApi
       .listPublic(signal)
       .then((list) => {
-        if (!signal?.aborted) setBarbers(list);
+        if (signal?.aborted) return;
+        setBarbers(list);
+        setBarbersState('ready');
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!signal?.aborted) setBarbersState('error');
+      });
   }, []);
 
   useEffect(() => {
@@ -150,6 +159,11 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
       });
     }
 
+    // Only fetch protected customer booking history once the account email is verified.
+    if (!emailVerified) {
+      return () => controller.abort();
+    }
+
     appointmentsApi
       .listCustomerAppointments(0, 1, controller.signal)
       .then((page) => {
@@ -168,7 +182,7 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
       .catch(() => undefined);
 
     return () => controller.abort();
-  }, [isCustomer, username]);
+  }, [isCustomer, username, emailVerified]);
 
   // Clear private contact details and search whenever the session changes (shared-device hygiene).
   useEffect(() => {
@@ -254,15 +268,43 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
     [barbers, ratings, ratingsState],
   );
 
-  const bookableDates = useMemo(
-    () => rescheduleDates(now, rules, DEFAULT_TIME_SLOTS, dayCount),
-    [now, rules, dayCount],
+  const allBookableDates = useMemo(
+    () => rescheduleDates(now, rules, DEFAULT_TIME_SLOTS, rules.maxAdvanceDays + 1),
+    [now, rules],
   );
+
+  const bookableDates = useMemo(
+    () => allBookableDates.slice(0, dayCount),
+    [allBookableDates, dayCount],
+  );
+
+  const selectedDateExpired = selectedDate !== '' && !bookableDates.includes(selectedDate);
+
+  // Never silently roll over a chosen date to the next open day when the clock passes its last slot.
+  useEffect(() => {
+    if (!selectedDateExpired) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      setSelectedDate('');
+      setSelectedTime('');
+      if (step >= 3) {
+        setStep(3);
+        setErrorMessage(
+          'The date you selected is no longer available. Please choose a new date and time.',
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDateExpired, step, setErrorMessage]);
 
   const activeDate = useMemo(() => {
     if (selectedDate && bookableDates.includes(selectedDate)) return selectedDate;
+    if (selectedDateExpired) return '';
     return bookableDates[0] ?? '';
-  }, [selectedDate, bookableDates]);
+  }, [selectedDate, bookableDates, selectedDateExpired]);
 
   const availability = useBookingAvailability(
     step >= 3,
@@ -275,6 +317,41 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
 
   const effectiveTime = availability.openSlots.includes(selectedTime) ? selectedTime : '';
 
+  // If the customer is on Step 4 and the chosen time slot expires, return them to Step 3 explicitly.
+  useEffect(() => {
+    if (
+      step === 4 &&
+      !unconfirmedAttempt &&
+      selectedTime !== '' &&
+      availability.status === 'ready' &&
+      !availability.openSlots.includes(selectedTime)
+    ) {
+      let cancelled = false;
+      void Promise.resolve().then(() => {
+        if (cancelled) return;
+        setSelectedTime('');
+        setStep(3);
+        setErrorMessage(
+          'The time slot you selected is no longer available. Please choose another time.',
+        );
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [
+    step,
+    unconfirmedAttempt,
+    selectedTime,
+    availability.status,
+    availability.openSlots,
+    setErrorMessage,
+  ]);
+
+  const emailVerificationRequired = needsEmailVerificationFor(
+    unconfirmedAttempt ? unconfirmedAttempt.payload.customerEmail : customerEmail,
+  );
+
   const estimatedEndTime = useMemo(() => {
     if (!effectiveTime || !selectedService) return '';
     return computeEstimatedEndTime(effectiveTime, selectedService.durationMinutes);
@@ -282,6 +359,17 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
+
+    if (unconfirmedAttempt) {
+      const outcome = await retryUnconfirmed();
+      if (outcome.conflict) {
+        setSelectedTime('');
+        setStep(3);
+        availability.retry();
+      }
+      return;
+    }
+
     if (!selectedService || !activeDate) return;
 
     if (availability.status !== 'ready') {
@@ -348,7 +436,23 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
         </Alert>
       ) : null}
 
-      {unconfirmedWarning ? <Alert tone="warning">{unconfirmedWarning}</Alert> : null}
+      {unconfirmedWarning ? (
+        <Alert
+          tone="warning"
+          action={
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={submitting}
+              onClick={discardUnconfirmed}
+            >
+              Start Different Booking
+            </Button>
+          }
+        >
+          {unconfirmedWarning}
+        </Alert>
+      ) : null}
 
       <div role="status">
         {successMessage ? (
@@ -537,6 +641,20 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                   </div>
                 </button>
 
+                {barbersState === 'error' ? (
+                  <Alert
+                    tone="error"
+                    className="sm:col-span-2"
+                    action={
+                      <Button variant="secondary" size="sm" onClick={() => loadCatalogAndBarbers()}>
+                        Retry
+                      </Button>
+                    }
+                  >
+                    Could not load the barber roster. You can retry or continue with No Preference.
+                  </Alert>
+                ) : null}
+
                 {stylistProfiles.map((profile) => {
                   const selected = selectedBarber === profile.name;
                   return (
@@ -574,7 +692,16 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                 <Button variant="secondary" onClick={() => setStep(1)}>
                   Back
                 </Button>
-                <Button onClick={() => setStep(3)}>Continue to Date &amp; Time</Button>
+                <Button
+                  onClick={() => {
+                    if (!selectedDate && bookableDates[0]) {
+                      setSelectedDate(bookableDates[0]);
+                    }
+                    setStep(3);
+                  }}
+                >
+                  Continue to Date &amp; Time
+                </Button>
               </div>
             </div>
           ) : null}
@@ -624,10 +751,10 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                     );
                   })}
                 </div>
-                {dayCount < rules.maxAdvanceDays ? (
+                {bookableDates.length < allBookableDates.length ? (
                   <button
                     type="button"
-                    onClick={() => setDayCount((c) => Math.min(c + 14, rules.maxAdvanceDays))}
+                    onClick={() => setDayCount((c) => Math.min(c + 14, allBookableDates.length))}
                     className="text-xs font-semibold text-accent hover:underline cursor-pointer"
                   >
                     Show more dates
@@ -683,7 +810,10 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                 </Button>
                 <Button
                   disabled={availability.status !== 'ready' || !activeDate || !effectiveTime}
-                  onClick={() => setStep(4)}
+                  onClick={() => {
+                    if (activeDate) setSelectedDate(activeDate);
+                    setStep(4);
+                  }}
                 >
                   Continue to Details
                 </Button>
@@ -778,6 +908,9 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                     id="booking-email-code"
                     type="text"
                     required
+                    minLength={16}
+                    maxLength={16}
+                    pattern="[A-Za-z0-9_-]{16}"
                     value={emailCode}
                     onChange={(e) => setEmailCode(e.target.value)}
                     placeholder="Enter 16-character code"
@@ -790,10 +923,13 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
                 <Button variant="secondary" onClick={() => setStep(3)} disabled={submitting}>
                   Back
                 </Button>
-                <Button type="submit" disabled={submitting || availability.status !== 'ready'}>
+                <Button
+                  type="submit"
+                  disabled={submitting || (!unconfirmedAttempt && availability.status !== 'ready')}
+                >
                   {submitting
                     ? 'Submitting…'
-                    : unconfirmedWarning
+                    : unconfirmedAttempt
                       ? 'Retry Booking'
                       : emailVerificationRequired
                         ? 'Verify & Request Booking'
@@ -867,6 +1003,7 @@ export function BookingWizard({ wizardRef, isCustomer = false, onBooked }: Booki
           price={receipt.agreedPrice}
           guestEmail={receipt.guestEmail}
           isCustomer={isCustomer}
+          accountEmail={isCustomer && username.includes('@') ? username : undefined}
           onClose={resetWizard}
         />
       ) : null}

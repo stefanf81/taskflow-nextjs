@@ -108,6 +108,7 @@ export function sendTelemetryBeacon(event: TelemetryEvent): Promise<unknown> {
     method: 'POST',
     keepalive: true,
     credentials: 'omit',
+    referrerPolicy: 'no-referrer',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(event),
   });

@@ -166,6 +166,24 @@ export function AdminSchedulesTab() {
                   Weekly Working Hours
                 </h3>
 
+                {editor.revisionConflict ? (
+                  <Alert
+                    tone="warning"
+                    action={
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void editor.reloadAfterConflict()}
+                      >
+                        Reload Latest Schedule
+                      </Button>
+                    }
+                  >
+                    This schedule was modified in another session. Reload the latest version before
+                    saving your changes.
+                  </Alert>
+                ) : null}
+
                 {editor.scheduleConflicts ? (
                   <Alert
                     tone="warning"

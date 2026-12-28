@@ -1,5 +1,7 @@
 'use client';
 
+import { useRef, type KeyboardEvent } from 'react';
+
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
@@ -21,6 +23,31 @@ export function SegmentedControl<T extends string>({
   ariaLabel,
   className,
 }: SegmentedControlProps<T>) {
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  function handleKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (options.length === 0) return;
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (index + 1) % options.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (index - 1 + options.length) % options.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = options.length - 1;
+    }
+
+    if (nextIndex !== null) {
+      event.preventDefault();
+      const target = options[nextIndex];
+      if (target) {
+        onChange(target.value);
+        tabRefs.current[nextIndex]?.focus();
+      }
+    }
+  }
+
   return (
     <div
       role="tablist"
@@ -32,15 +59,20 @@ export function SegmentedControl<T extends string>({
         .filter(Boolean)
         .join(' ')}
     >
-      {options.map((opt) => {
+      {options.map((opt, index) => {
         const active = opt.value === value;
         return (
           <button
             key={opt.value}
+            ref={(el) => {
+              tabRefs.current[index] = el;
+            }}
             type="button"
             role="tab"
             aria-selected={active}
+            tabIndex={active ? 0 : -1}
             onClick={() => onChange(opt.value)}
+            onKeyDown={(e) => handleKeyDown(e, index)}
             className={
               active
                 ? 'px-3 py-1.5 rounded-lg text-xs font-bold bg-accent text-on-accent transition-colors cursor-pointer'

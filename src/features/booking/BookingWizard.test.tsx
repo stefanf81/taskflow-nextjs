@@ -190,4 +190,92 @@ describe('BookingWizard', () => {
       ).toBeInTheDocument(),
     );
   });
+
+  it('replays the original immutable snapshot and Idempotency-Key even after form edits (C1)', async () => {
+    vi.spyOn(appointmentsApi, 'getBusySlots').mockResolvedValue([]);
+    const createSpy = vi
+      .spyOn(appointmentsApi, 'createAppointment')
+      .mockRejectedValueOnce(new ApiError(504, { title: 'Gateway Timeout' }))
+      .mockResolvedValueOnce({
+        id: 55,
+        publicId: 'TF-0055',
+        customerName: 'Alex Morgan',
+        customerEmail: 'alex@example.com',
+        customerPhone: '555-0111',
+        barberName: 'Alex the Barber',
+        bookingDate: '2026-12-28',
+        bookingTime: '10:00',
+        serviceType: 'Classic Haircut',
+        status: 'CANCELLED',
+        createdAt: '2026-12-27T12:00:00Z',
+        updatedAt: '2026-12-27T12:00:00Z',
+      });
+
+    renderWizard();
+    await waitFor(() => expect(screen.getByText('Classic Haircut')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Classic Haircut/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Stylist/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Date & Time/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '10:00 AM' })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '10:00 AM' }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Details/i }));
+
+    fireEvent.change(screen.getByLabelText('Full Name'), { target: { value: 'Alex Morgan' } });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'alex@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '555-0111' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /Request Booking/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Retry Booking/i })).toBeInTheDocument(),
+    );
+
+    // Edit phone number after ambiguous failure — Retry Booking must still replay original snapshot
+    fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '555-0222' } });
+    fireEvent.click(screen.getByRole('button', { name: /Retry Booking/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: /Booking Cancelled/i })).toBeInTheDocument(),
+    );
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(createSpy.mock.calls[1]?.[0].customerPhone).toBe('555-0111');
+    expect(createSpy.mock.calls[1]?.[1]).toBe(createSpy.mock.calls[0]?.[1]);
+    // Terminal CANCELLED receipt must not offer calendar export (H5)
+    expect(screen.queryByRole('button', { name: /Add to Calendar/i })).not.toBeInTheDocument();
+  });
+
+  it('returns to Step 3 and refreshes availability on HTTP 400 occupied slot error (H4)', async () => {
+    const busySpy = vi.spyOn(appointmentsApi, 'getBusySlots').mockResolvedValue([]);
+    vi.spyOn(appointmentsApi, 'createAppointment').mockRejectedValueOnce(
+      new ApiError(400, { detail: 'The selected slot is already booked or unavailable.' }),
+    );
+
+    renderWizard();
+    await waitFor(() => expect(screen.getByText('Classic Haircut')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Classic Haircut/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Stylist/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Date & Time/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '10:00 AM' })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '10:00 AM' }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Details/i }));
+
+    fireEvent.change(screen.getByLabelText('Full Name'), { target: { value: 'Alex Morgan' } });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'alex@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '555-0111' } });
+    fireEvent.click(screen.getByRole('button', { name: /Request Booking/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: /3\. Select Date & Time/i })).toBeInTheDocument(),
+    );
+    expect(busySpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
 });

@@ -52,6 +52,7 @@ export function ReschedulePicker({
   const [dayCount, setDayCount] = useState(RESCHEDULE_DAY_COUNT);
   const [selectedDate, setSelectedDate] = useState(currentDate);
   const [selectedTime, setSelectedTime] = useState('');
+  const [expiredNotice, setExpiredNotice] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
   const [availability, setAvailability] = useState<AvailabilityState>({
     key: '',
@@ -60,15 +61,36 @@ export function ReschedulePicker({
     error: null,
   });
 
-  const dates = useMemo(
-    () => rescheduleDates(now, rules, DEFAULT_TIME_SLOTS, dayCount, currentDate),
-    [now, rules, dayCount, currentDate],
+  const allDates = useMemo(
+    () => rescheduleDates(now, rules, DEFAULT_TIME_SLOTS, rules.maxAdvanceDays + 1, currentDate),
+    [now, rules, currentDate],
   );
+
+  const dates = useMemo(() => allDates.slice(0, dayCount), [allDates, dayCount]);
+
+  const dateExpired = selectedDate !== '' && !dates.includes(selectedDate);
+
+  useEffect(() => {
+    if (!dateExpired) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      setSelectedDate('');
+      setSelectedTime('');
+      setExpiredNotice(
+        'The selected date is no longer available. Please choose another date and time.',
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [dateExpired]);
 
   const activeDate = useMemo(() => {
     if (selectedDate && dates.includes(selectedDate)) return selectedDate;
+    if (dateExpired) return '';
     return dates[0] ?? '';
-  }, [selectedDate, dates]);
+  }, [selectedDate, dates, dateExpired]);
 
   const requestKey =
     activeDate && (guestEmail === undefined || guestEmail.trim().length > 0)
@@ -142,6 +164,11 @@ export function ReschedulePicker({
       </div>
 
       {errorMessage ? <Alert tone="error">{errorMessage}</Alert> : null}
+      {expiredNotice ? (
+        <Alert tone="warning" dismissible onDismiss={() => setExpiredNotice(null)}>
+          {expiredNotice}
+        </Alert>
+      ) : null}
       {slotsError ? (
         <Alert
           tone="error"
@@ -166,6 +193,7 @@ export function ReschedulePicker({
               onClick={() => {
                 setSelectedDate(dateStr);
                 setSelectedTime('');
+                setExpiredNotice(null);
               }}
               aria-pressed={selected}
               className={`slot-picker-btn date-chip-btn cursor-pointer ${selected ? 'slot-selected' : ''}`}
@@ -178,13 +206,11 @@ export function ReschedulePicker({
         })}
       </div>
 
-      {dayCount < rules.maxAdvanceDays ? (
+      {dates.length < allDates.length ? (
         <div>
           <button
             type="button"
-            onClick={() =>
-              setDayCount((c) => Math.min(c + RESCHEDULE_DAY_COUNT, rules.maxAdvanceDays))
-            }
+            onClick={() => setDayCount((c) => Math.min(c + RESCHEDULE_DAY_COUNT, allDates.length))}
             className="text-xs font-semibold text-accent hover:underline cursor-pointer"
           >
             Show more dates

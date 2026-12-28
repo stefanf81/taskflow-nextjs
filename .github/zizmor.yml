@@ -1,3 +1,7 @@
+# zizmor configuration (https://docs.zizmor.sh/configuration/), read by the
+# `Audit workflows with zizmor` step of ci.yml's workflow-lint job.
 rules:
+  # actionlint 1.7.12 does not parse GitHub's `$/` self-repository syntax yet;
+  # `./` resolves to the same checked-out files.
   self-repository:
     disable: true

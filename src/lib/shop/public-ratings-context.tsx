@@ -1,6 +1,14 @@
 'use client';
 
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import type { BarberRating } from '@/types/api';
 import { reviewsApi } from '@/lib/api/endpoints';
 import type { RatingsDisplayState } from '@/features/booking/stylist-profiles';
@@ -8,17 +16,24 @@ import type { RatingsDisplayState } from '@/features/booking/stylist-profiles';
 interface PublicRatingsContextValue {
   ratings: BarberRating[];
   ratingsState: RatingsDisplayState;
+  refreshRatings: () => void;
 }
 
 const PublicRatingsContext = createContext<PublicRatingsContextValue | null>(null);
 
 /**
  * Shares a single `GET /api/v1/reviews/public/barber-ratings` request across landing sections
- * (`BookingWizard` and `ShopDetails`) so the landing page never fetches ratings twice.
+ * (`BookingWizard`, `ShopDetails`, `PostBookingActions`) so the landing page never fetches ratings
+ * twice and refreshes ratings cleanly after a new review is submitted.
  */
 export function PublicRatingsProvider({ children }: { children: ReactNode }) {
   const [ratings, setRatings] = useState<BarberRating[]>([]);
   const [ratingsState, setRatingsState] = useState<RatingsDisplayState>('loading');
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const refreshRatings = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -36,9 +51,12 @@ export function PublicRatingsProvider({ children }: { children: ReactNode }) {
         }
       });
     return () => controller.abort();
-  }, []);
+  }, [refreshTick]);
 
-  const value = useMemo(() => ({ ratings, ratingsState }), [ratings, ratingsState]);
+  const value = useMemo(
+    () => ({ ratings, ratingsState, refreshRatings }),
+    [ratings, ratingsState, refreshRatings],
+  );
   return <PublicRatingsContext.Provider value={value}>{children}</PublicRatingsContext.Provider>;
 }
 
@@ -50,6 +68,11 @@ export function usePublicRatings(): PublicRatingsContextValue {
   const ctx = useContext(PublicRatingsContext);
   const [localRatings, setLocalRatings] = useState<BarberRating[]>([]);
   const [localState, setLocalState] = useState<RatingsDisplayState>('loading');
+  const [localTick, setLocalTick] = useState(0);
+
+  const localRefresh = useCallback(() => {
+    setLocalTick((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     if (ctx !== null) return;
@@ -68,7 +91,7 @@ export function usePublicRatings(): PublicRatingsContextValue {
         }
       });
     return () => controller.abort();
-  }, [ctx]);
+  }, [ctx, localTick]);
 
-  return ctx ?? { ratings: localRatings, ratingsState: localState };
+  return ctx ?? { ratings: localRatings, ratingsState: localState, refreshRatings: localRefresh };
 }

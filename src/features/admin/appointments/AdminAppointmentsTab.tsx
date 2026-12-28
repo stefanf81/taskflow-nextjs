@@ -4,12 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isOverdue, isSlotInPast } from '@taskflow/domain';
 import type { AppointmentItem, AppointmentStats } from '@/types/api';
 import { appointmentsApi } from '@/lib/api/endpoints';
+import { SessionChangedError, sessionCoordinator } from '@/lib/api/http-client';
 import { ApiError, extractApiError } from '@/lib/api/validation';
 import { formatUsd } from '@/lib/format';
 import { useShopClock } from '@/lib/shop/shop-context';
 import { formatLocalDate, formatTime12Hour } from '@/lib/time-utils';
 import { useFlash } from '@/lib/ui/flash-context';
 import { Button } from '@/components/ui/Button';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Icon } from '@/components/ui/Icon';
 import { alarmClockIcon } from '@/components/ui/icons/alarm-clock';
@@ -41,11 +43,41 @@ export function AdminAppointmentsTab() {
   const [totalPages, setTotalPages] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<number | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<number>>(new Set());
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<number>>(new Set());
   const [bulkApproving, setBulkApproving] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [confirmCancelItem, setConfirmCancelItem] = useState<AppointmentItem | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const bulkAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const querySeqRef = useRef(0);
+
+  const setItemBusy = useCallback((id: number, busy: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const requestRefresh = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const offSession = sessionCoordinator.onSessionChanged(() => {
+      bulkAbortRef.current?.abort();
+    });
+    return () => {
+      mountedRef.current = false;
+      bulkAbortRef.current?.abort();
+      offSession();
+    };
+  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -59,6 +91,7 @@ export function AdminAppointmentsTab() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const seq = ++querySeqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
@@ -69,13 +102,22 @@ export function AdminAppointmentsTab() {
         PAGE_SIZE,
         controller.signal,
       );
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || querySeqRef.current !== seq) return;
+      if (
+        res.page.content.length === 0 &&
+        res.page.page.totalPages > 0 &&
+        page >= res.page.page.totalPages
+      ) {
+        setPage(res.page.page.totalPages - 1);
+        return;
+      }
       setItems(res.page.content);
       setStats(res.stats);
       setTotalPages(res.page.page.totalPages);
       setLoading(false);
     } catch (err: unknown) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || querySeqRef.current !== seq) return;
+      if (err instanceof SessionChangedError) return;
       setLoadError(extractApiError(err, 'Could not load appointments.'));
       setLoading(false);
     }
@@ -90,7 +132,7 @@ export function AdminAppointmentsTab() {
       active = false;
       abortRef.current?.abort();
     };
-  }, [load, appointmentsVersion]);
+  }, [load, appointmentsVersion, refreshTick]);
 
   const approvableIds = useMemo(() => {
     const ids = new Set<number>();
@@ -136,35 +178,40 @@ export function AdminAppointmentsTab() {
 
   async function handleStatus(item: AppointmentItem, status: 'APPROVED' | 'DENIED') {
     setErrorMessage(null);
-    setBusyId(item.id);
+    setItemBusy(item.id, true);
     const settleEcho = expectOwnChange(item.id);
     try {
       await appointmentsApi.updateStatus(item.id, status);
       settleEcho(true);
+      if (!mountedRef.current) return;
       setSuccessMessage(`Appointment ${item.publicId} marked ${status.toLowerCase()}.`);
-      await load();
+      requestRefresh();
     } catch (err) {
       settleEcho(false);
+      if (!mountedRef.current || err instanceof SessionChangedError) return;
       setErrorMessage(extractApiError(err, 'Could not update appointment status.'));
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setItemBusy(item.id, false);
     }
   }
 
-  async function handleDelete(item: AppointmentItem) {
+  async function handleCancelAppointment(item: AppointmentItem) {
     setErrorMessage(null);
-    setBusyId(item.id);
+    setItemBusy(item.id, true);
     const settleEcho = expectOwnChange(item.id);
     try {
       await appointmentsApi.deleteAppointment(item.id);
       settleEcho(true);
-      setSuccessMessage(`Appointment ${item.publicId} deleted.`);
-      await load();
+      if (!mountedRef.current) return;
+      setConfirmCancelItem(null);
+      setSuccessMessage(`Appointment ${item.publicId} cancelled.`);
+      requestRefresh();
     } catch (err) {
       settleEcho(false);
-      setErrorMessage(extractApiError(err, 'Could not delete appointment.'));
+      if (!mountedRef.current || err instanceof SessionChangedError) return;
+      setErrorMessage(extractApiError(err, 'Could not cancel appointment.'));
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setItemBusy(item.id, false);
     }
   }
 
@@ -174,10 +221,22 @@ export function AdminAppointmentsTab() {
     setErrorMessage(null);
     setBulkApproving(true);
 
+    bulkAbortRef.current?.abort();
+    const controller = new AbortController();
+    bulkAbortRef.current = controller;
+    const startEpoch = sessionCoordinator.epoch;
+
     let approved = 0;
     let firstError: unknown = null;
     try {
       for (const item of targets) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          sessionCoordinator.epoch !== startEpoch
+        ) {
+          break;
+        }
         const settleEcho = expectOwnChange(item.id);
         try {
           await appointmentsApi.updateStatus(item.id, 'APPROVED');
@@ -185,9 +244,18 @@ export function AdminAppointmentsTab() {
           approved += 1;
         } catch (err) {
           settleEcho(false);
+          if (err instanceof SessionChangedError) break;
           if (firstError === null) firstError = err;
           if (err instanceof ApiError && err.status === 401) break;
         }
+      }
+
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        sessionCoordinator.epoch !== startEpoch
+      ) {
+        return;
       }
 
       setSelectedIds(new Set());
@@ -204,9 +272,14 @@ export function AdminAppointmentsTab() {
             : `Approved ${approved} of ${targets.length}; ${failedCount} could not be approved. ${reason}`,
         );
       }
-      await load();
+      requestRefresh();
     } finally {
-      setBulkApproving(false);
+      if (bulkAbortRef.current === controller) {
+        bulkAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setBulkApproving(false);
+      }
     }
   }
 
@@ -285,7 +358,7 @@ export function AdminAppointmentsTab() {
             aria-label="Search appointments"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="Search customer, ref, barber…"
+            placeholder="Search customer, email, phone, or ref…"
             className="search-input"
           />
         </div>
@@ -333,9 +406,10 @@ export function AdminAppointmentsTab() {
             const isCancelled = upperStatus === 'CANCELLED';
             const canApprove = approvableIds.has(item.id);
             const canDeny = upperStatus === 'PENDING' || upperStatus === 'APPROVED';
+            const canCancel = upperStatus === 'PENDING' || upperStatus === 'APPROVED';
             const canBulkSelect = upperStatus === 'PENDING' && canApprove;
             const overdue = upperStatus === 'PENDING' && isOverdue(item, now);
-            const isBusy = busyId === item.id || bulkApproving;
+            const isBusy = busyIds.has(item.id) || bulkApproving;
 
             return (
               <article
@@ -398,15 +472,17 @@ export function AdminAppointmentsTab() {
                       {upperStatus === 'APPROVED' ? 'Revoke' : 'Deny'}
                     </Button>
                   ) : null}
-                  <button
-                    type="button"
-                    className="action-btn btn-delete"
-                    aria-label={`Delete appointment ${item.publicId}`}
-                    disabled={isBusy}
-                    onClick={() => void handleDelete(item)}
-                  >
-                    <Icon icon={trashIcon} className="size-4" />
-                  </button>
+                  {canCancel ? (
+                    <button
+                      type="button"
+                      className="action-btn btn-delete"
+                      aria-label={`Cancel appointment ${item.publicId}`}
+                      disabled={isBusy}
+                      onClick={() => setConfirmCancelItem(item)}
+                    >
+                      <Icon icon={trashIcon} className="size-4" />
+                    </button>
+                  ) : null}
                 </div>
               </article>
             );
@@ -437,6 +513,17 @@ export function AdminAppointmentsTab() {
           ) : null}
         </div>
       )}
+
+      {confirmCancelItem ? (
+        <ConfirmDialog
+          title="Cancel Appointment"
+          description={`Cancel appointment ${confirmCancelItem.publicId} for ${confirmCancelItem.customerName} (${confirmCancelItem.serviceType} on ${formatLocalDate(confirmCancelItem.bookingDate)} at ${formatTime12Hour(confirmCancelItem.bookingTime)})?`}
+          confirmLabel="Cancel Appointment"
+          busy={busyIds.has(confirmCancelItem.id)}
+          onConfirm={() => void handleCancelAppointment(confirmCancelItem)}
+          onCancel={() => setConfirmCancelItem(null)}
+        />
+      ) : null}
     </div>
   );
 }

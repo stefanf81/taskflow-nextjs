@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from 'react';
 import { authApi } from '@/lib/api/endpoints';
+import { sessionCoordinator } from '@/lib/api/http-client';
 import { extractApiError } from '@/lib/api/validation';
 import { useAuth } from '@/lib/auth/auth-context';
 import { Alert } from '@/components/ui/Alert';
@@ -23,6 +24,7 @@ export function EmailVerification() {
     setSuccessMessage(null);
     setSubmitting(true);
     try {
+      await sessionCoordinator.ensureCsrfToken().catch(() => undefined);
       await authApi.verifyEmail(code.trim());
       markEmailVerified();
     } catch (err) {
@@ -37,6 +39,7 @@ export function EmailVerification() {
     setSuccessMessage(null);
     setResending(true);
     try {
+      await sessionCoordinator.ensureCsrfToken().catch(() => undefined);
       await authApi.resendVerificationCode();
       setSuccessMessage('A new short code is on its way. Your recovery code is unchanged.');
     } catch (err) {

@@ -10,6 +10,7 @@ import { formatLocalDate, formatTime12Hour } from '@/lib/time-utils';
 import { useFlash } from '@/lib/ui/flash-context';
 import { Alert } from '@/components/ui/Alert';
 import { Button } from '@/components/ui/Button';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Icon } from '@/components/ui/Icon';
 import { checkIcon } from '@/components/ui/icons/check';
@@ -56,8 +57,13 @@ export function AdminCalendarTab() {
   const { appointmentsVersion, expectOwnChange } = useAdminEvents();
 
   const [view, setView] = useState<CalendarView>('week');
-  const [anchor, setAnchor] = useState<string>(today);
+  const [manualAnchor, setManualAnchor] = useState<string | null>(null);
+  const anchor = manualAnchor ?? today;
   const [barberFilter, setBarberFilter] = useState<string>(ALL_BARBERS);
+  const [confirmAction, setConfirmAction] = useState<{
+    kind: 'revoke' | 'cancel';
+    entry: CalendarAppointmentResponse;
+  } | null>(null);
 
   const [roster, setRoster] = useState<Barber[]>([]);
   const [rosterError, setRosterError] = useState<string | null>(null);
@@ -191,7 +197,7 @@ export function AdminCalendarTab() {
   }, [rules, dates, shown, columns, view]);
 
   function openDay(date: string) {
-    setAnchor(date);
+    setManualAnchor(date);
     setView('day');
     setSelectedId(null);
   }
@@ -210,6 +216,7 @@ export function AdminCalendarTab() {
     try {
       await appointmentsApi.updateStatus(entry.id, status);
       settleEcho(true);
+      setConfirmAction(null);
       setSuccessMessage(`Appointment for ${entry.customerName} marked ${status.toLowerCase()}.`);
       if (status === 'DENIED') setSelectedId(null);
       await loadCalendar();
@@ -221,19 +228,20 @@ export function AdminCalendarTab() {
     }
   }
 
-  async function handleDelete(entry: CalendarAppointmentResponse) {
+  async function handleCancelAppointment(entry: CalendarAppointmentResponse) {
     setErrorMessage(null);
     setBusyId(entry.id);
     const settleEcho = expectOwnChange(entry.id);
     try {
       await appointmentsApi.deleteAppointment(entry.id);
       settleEcho(true);
+      setConfirmAction(null);
       setSelectedId(null);
-      setSuccessMessage(`Appointment for ${entry.customerName} deleted.`);
+      setSuccessMessage(`Appointment for ${entry.customerName} cancelled.`);
       await loadCalendar();
     } catch (err) {
       settleEcho(false);
-      setErrorMessage(extractApiError(err, 'Could not delete appointment.'));
+      setErrorMessage(extractApiError(err, 'Could not cancel appointment.'));
     } finally {
       setBusyId(null);
     }
@@ -260,18 +268,18 @@ export function AdminCalendarTab() {
             variant="secondary"
             size="sm"
             aria-label={view === 'day' ? 'Previous day' : 'Previous week'}
-            onClick={() => setAnchor((a) => shiftDate(a, -stepOf(view)))}
+            onClick={() => setManualAnchor((a) => shiftDate(a ?? today, -stepOf(view)))}
           >
             <Icon icon={chevronLeftIcon} className="size-4" />
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => setAnchor(today)}>
+          <Button variant="secondary" size="sm" onClick={() => setManualAnchor(null)}>
             Today
           </Button>
           <Button
             variant="secondary"
             size="sm"
             aria-label={view === 'day' ? 'Next day' : 'Next week'}
-            onClick={() => setAnchor((a) => shiftDate(a, stepOf(view)))}
+            onClick={() => setManualAnchor((a) => shiftDate(a ?? today, stepOf(view)))}
           >
             <Icon icon={chevronRightIcon} className="size-4" />
           </Button>
@@ -299,7 +307,7 @@ export function AdminCalendarTab() {
             aria-label="Jump to date"
             value={anchor}
             onChange={(e) => {
-              if (e.target.value) setAnchor(e.target.value);
+              if (e.target.value) setManualAnchor(e.target.value);
             }}
             className="form-control text-xs py-2"
           />
@@ -374,7 +382,13 @@ export function AdminCalendarTab() {
               variant="danger"
               size="sm"
               disabled={busyId === selected.id}
-              onClick={() => void handleStatus(selected, 'DENIED')}
+              onClick={() => {
+                if (selected.status.toUpperCase() === 'APPROVED') {
+                  setConfirmAction({ kind: 'revoke', entry: selected });
+                } else {
+                  void handleStatus(selected, 'DENIED');
+                }
+              }}
             >
               <Icon icon={xIcon} className="size-3.5" />
               {selected.status.toUpperCase() === 'APPROVED' ? 'Revoke & Decline' : 'Decline'}
@@ -383,10 +397,10 @@ export function AdminCalendarTab() {
               variant="secondary"
               size="sm"
               disabled={busyId === selected.id}
-              onClick={() => void handleDelete(selected)}
+              onClick={() => setConfirmAction({ kind: 'cancel', entry: selected })}
             >
               <Icon icon={trashIcon} className="size-3.5" />
-              Delete
+              Cancel Appointment
             </Button>
           </div>
         </section>
@@ -516,6 +530,27 @@ export function AdminCalendarTab() {
           </table>
         </div>
       )}
+
+      {confirmAction ? (
+        <ConfirmDialog
+          title={
+            confirmAction.kind === 'revoke' ? 'Revoke Approved Appointment' : 'Cancel Appointment'
+          }
+          description={
+            confirmAction.kind === 'revoke'
+              ? `Revoke and decline the approved ${confirmAction.entry.serviceType} appointment for ${confirmAction.entry.customerName} on ${formatLocalDate(confirmAction.entry.bookingDate)} at ${formatTime12Hour(confirmAction.entry.bookingTime)}?`
+              : `Cancel the ${confirmAction.entry.serviceType} appointment for ${confirmAction.entry.customerName} on ${formatLocalDate(confirmAction.entry.bookingDate)} at ${formatTime12Hour(confirmAction.entry.bookingTime)}?`
+          }
+          confirmLabel={confirmAction.kind === 'revoke' ? 'Revoke & Decline' : 'Cancel Appointment'}
+          busy={busyId === confirmAction.entry.id}
+          onConfirm={() =>
+            confirmAction.kind === 'revoke'
+              ? void handleStatus(confirmAction.entry, 'DENIED')
+              : void handleCancelAppointment(confirmAction.entry)
+          }
+          onCancel={() => setConfirmAction(null)}
+        />
+      ) : null}
     </div>
   );
 }

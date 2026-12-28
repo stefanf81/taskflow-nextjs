@@ -69,6 +69,7 @@ describe('PostBookingActions', () => {
       target: { value: 'alex@example.com' },
     });
     fireEvent.click(screen.getByRole('button', { name: /Cancel Booking/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm Cancellation/i }));
     await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith('tf-0042', 'alex@example.com'));
 
     // Review flow

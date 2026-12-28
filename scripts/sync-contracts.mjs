@@ -140,8 +140,21 @@ function verifyVendoredIntegrity() {
   const actual = computeVendoredChecksums();
   verifyChecksumsMatch(manifest.files, actual, 'CHECKSUMS.json');
 
-  const upstreamDir = process.env.TASKFLOW_UPSTREAM_DIR;
-  if (upstreamDir && existsSync(upstreamDir)) {
+  const upstreamDir = process.env.TASKFLOW_UPSTREAM_DIR?.trim();
+  if (upstreamDir) {
+    if (!existsSync(upstreamDir)) {
+      console.error(`TASKFLOW_UPSTREAM_DIR does not exist: ${upstreamDir}`);
+      process.exit(1);
+    }
+    const upstreamHead = execFileSync('git', ['-C', upstreamDir, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim();
+    if (upstreamHead !== commit) {
+      console.error(
+        `Upstream checkout HEAD (${upstreamHead}) does not match contracts/UPSTREAM_COMMIT (${commit}).`,
+      );
+      process.exit(1);
+    }
     const upstreamFiles = computeUpstreamChecksums(upstreamDir);
     verifyChecksumsMatch(upstreamFiles, actual, 'upstream checkout');
   }

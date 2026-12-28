@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, type ReactNode } from 'react';
+import { Fragment, useEffect, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   dashboardPathFor,
@@ -19,7 +19,7 @@ interface RoleGuardProps {
 }
 
 export function RoleGuard({ requiredRole, children }: RoleGuardProps) {
-  const { role, isBootstrapDone, isSigningOut, bootstrap } = useAuth();
+  const { role, sessionKey, isBootstrapDone, isSigningOut, bootstrap } = useAuth();
   const { setErrorMessage } = useFlash();
   const router = useRouter();
 
@@ -75,5 +75,5 @@ export function RoleGuard({ requiredRole, children }: RoleGuardProps) {
     );
   }
 
-  return <>{children}</>;
+  return <Fragment key={sessionKey}>{children}</Fragment>;
 }

@@ -3,6 +3,7 @@
 import { useRef, useState } from 'react';
 import type { AppointmentItem } from '@/types/api';
 import { appointmentsApi } from '@/lib/api/endpoints';
+import { SessionChangedError } from '@/lib/api/http-client';
 import { extractApiError } from '@/lib/api/validation';
 import { downloadTextFile, ICS_MIME_TYPE } from '@/lib/download';
 import { formatUsd } from '@/lib/format';
@@ -21,7 +22,49 @@ interface ReceiptModalProps {
   price?: number;
   guestEmail?: string;
   isCustomer?: boolean;
+  /** Signed-in customer's account email so calendar export uses the right endpoint. */
+  accountEmail?: string;
   onClose: () => void;
+}
+
+function receiptCopyForStatus(status: string): {
+  heading: string;
+  subtitle: string;
+  exportable: boolean;
+} {
+  switch (status.toUpperCase()) {
+    case 'PENDING':
+      return {
+        heading: 'Booking Request Received',
+        subtitle:
+          'The shop owner will review your slot request and confirm it. Keep your booking code:',
+        exportable: true,
+      };
+    case 'APPROVED':
+      return {
+        heading: 'Booking Confirmed',
+        subtitle: 'Keep your booking code for rescheduling or cancellation:',
+        exportable: true,
+      };
+    case 'DENIED':
+      return {
+        heading: 'Booking Declined',
+        subtitle: 'This booking request was declined by the shop. Reference code:',
+        exportable: false,
+      };
+    case 'CANCELLED':
+      return {
+        heading: 'Booking Cancelled',
+        subtitle: 'This appointment has been cancelled. Reference code:',
+        exportable: false,
+      };
+    default:
+      return {
+        heading: 'Booking Recorded',
+        subtitle: 'Keep your booking code for reference:',
+        exportable: false,
+      };
+  }
 }
 
 export function ReceiptModal({
@@ -29,6 +72,7 @@ export function ReceiptModal({
   price,
   guestEmail,
   isCustomer = false,
+  accountEmail,
   onClose,
 }: ReceiptModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -37,23 +81,26 @@ export function ReceiptModal({
 
   useDialogFocus(dialogRef, onClose);
 
-  const isPending = appointment.status.toUpperCase() === 'PENDING';
+  const { heading, subtitle, exportable } = receiptCopyForStatus(appointment.status);
+  const bookingEmail = (guestEmail ?? appointment.customerEmail ?? '').trim();
+  const useCustomerEndpoint =
+    isCustomer &&
+    (!accountEmail || bookingEmail.toLowerCase() === accountEmail.trim().toLowerCase());
 
   async function handleDownloadCalendar() {
+    if (!exportable) return;
     setErrorMessage(null);
     setDownloading(true);
     try {
-      const exported = isCustomer
+      const exported = useCustomerEndpoint
         ? await appointmentsApi.exportCustomerCalendar(appointment.publicId)
-        : await appointmentsApi.exportPublicCalendar(
-            appointment.publicId,
-            guestEmail ?? appointment.customerEmail,
-          );
+        : await appointmentsApi.exportPublicCalendar(appointment.publicId, bookingEmail);
       const ok = downloadTextFile(exported.content, exported.filename, ICS_MIME_TYPE);
       if (!ok) {
         setErrorMessage('Could not start calendar download in this browser.');
       }
     } catch (err) {
+      if (err instanceof SessionChangedError) return;
       setErrorMessage(extractApiError(err, 'Could not export the calendar file.'));
     } finally {
       setDownloading(false);
@@ -89,7 +136,7 @@ export function ReceiptModal({
             <Icon icon={circleCheckIcon} className="size-6" />
           </div>
           <h2 id="receipt-modal-title" className="text-xl font-black uppercase text-white">
-            {isPending ? 'Booking Request Received' : 'Booking Confirmed'}
+            {heading}
           </h2>
           <div className="mt-2 flex items-center justify-center gap-2">
             <StatusBadge tone={toneForAppointmentStatus(appointment.status)}>
@@ -97,10 +144,7 @@ export function ReceiptModal({
             </StatusBadge>
           </div>
           <p className="text-xs text-zinc-400 mt-2.5 leading-relaxed">
-            {isPending
-              ? 'The shop owner will review your slot request and confirm it. Keep your booking code:'
-              : 'Keep your booking code for rescheduling or cancellation:'}{' '}
-            <strong className="text-accent font-mono">{appointment.publicId}</strong>
+            {subtitle} <strong className="text-accent font-mono">{appointment.publicId}</strong>
           </p>
         </div>
 
@@ -140,15 +184,17 @@ export function ReceiptModal({
         </dl>
 
         <div className="flex flex-col sm:flex-row gap-3">
-          <Button
-            variant="secondary"
-            onClick={() => void handleDownloadCalendar()}
-            disabled={downloading}
-            className="flex-1"
-          >
-            <Icon icon={downloadIcon} className="size-4" />
-            {downloading ? 'Preparing…' : 'Add to Calendar (.ics)'}
-          </Button>
+          {exportable ? (
+            <Button
+              variant="secondary"
+              onClick={() => void handleDownloadCalendar()}
+              disabled={downloading}
+              className="flex-1"
+            >
+              <Icon icon={downloadIcon} className="size-4" />
+              {downloading ? 'Preparing…' : 'Add to Calendar (.ics)'}
+            </Button>
+          ) : null}
           <Button onClick={onClose} className="flex-1">
             Done
           </Button>

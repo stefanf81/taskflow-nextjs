@@ -9,9 +9,10 @@ import { Button, ButtonLink } from '@/components/ui/Button';
 import { calendarIcon } from '@/components/ui/icons/calendar';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { BookingWizard } from '@/features/booking/BookingWizard';
+import { EmailVerification } from '@/features/customer/EmailVerification';
 
 export default function CustomerBookPage() {
-  const { logout, isSigningOut } = useAuth();
+  const { emailVerified, logout, isSigningOut } = useAuth();
   const { errorMessage, setErrorMessage } = useFlash();
   const router = useRouter();
 
@@ -53,7 +54,17 @@ export default function CustomerBookPage() {
         </Alert>
       ) : null}
 
-      <BookingWizard isCustomer />
+      {!emailVerified ? (
+        <div className="space-y-4">
+          <Alert tone="warning">
+            Verify your email address before booking from your customer account, or return to the
+            home page to book as a guest.
+          </Alert>
+          <EmailVerification />
+        </div>
+      ) : (
+        <BookingWizard isCustomer />
+      )}
     </main>
   );
 }

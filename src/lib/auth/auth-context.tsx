@@ -62,6 +62,7 @@ function postSessionBroadcast(message: SessionBroadcastMessage): void {
 interface AuthContextValue {
   username: string;
   role: UserRole;
+  sessionKey: string;
   emailVerified: boolean;
   isLoggedIn: boolean;
   isBootstrapDone: boolean;
@@ -84,6 +85,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [username, setUsername] = useState('');
   const [role, setRole] = useState<UserRole>('');
+  const [sessionVersion, setSessionVersion] = useState(0);
   const [emailVerified, setEmailVerified] = useState(true);
   const [isBootstrapDone, setIsBootstrapDone] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
@@ -115,6 +117,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     inflightBootstrapRef.current = null;
     sessionCoordinator.bumpEpoch();
     syncPrincipal('', '', true);
+    setSessionVersion((v) => v + 1);
     setIsBootstrapDone(true);
     if (wasLoggedIn) {
       sessionCoordinator.notifySessionChanged('ended');
@@ -129,6 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       inflightBootstrapRef.current = null;
       sessionCoordinator.bumpEpoch();
       syncPrincipal(nextUsername, nextRole, res.emailVerified !== false);
+      setSessionVersion((v) => v + 1);
       setSessionExpiredNotice(null);
       setLoginPromptRequested(false);
       setIsBootstrapDone(true);
@@ -183,6 +187,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (principalChanged) {
           sessionCoordinator.bumpEpoch();
           sessionCoordinator.notifySessionChanged('ended');
+          setSessionVersion((v) => v + 1);
         }
 
         syncPrincipal(nextUsername, nextRole, res.emailVerified !== false);
@@ -192,7 +197,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (principalChanged) {
             sessionCoordinator.notifySessionChanged('started');
           }
-          void authApi.fetchCsrfToken().catch(() => undefined);
+          void sessionCoordinator.ensureCsrfToken().catch(() => undefined);
         }
         return nextRole;
       } catch (err) {
@@ -229,6 +234,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (user: string, password: string): Promise<LoginResponse> => {
       const res = await authApi.login(user, password);
       applySession(res);
+      // Initialize the XSRF-TOKEN cookie before returning so the very first post-login
+      // mutation (such as email verification) does not fail with 403.
+      await sessionCoordinator.ensureCsrfToken().catch(() => undefined);
       return res;
     },
     [applySession],
@@ -266,6 +274,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       syncPrincipal('', '', true);
+      setSessionVersion((v) => v + 1);
       setIsBootstrapDone(true);
       setSessionExpiredNotice(null);
       setLoginPromptRequested(false);
@@ -308,6 +317,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const principalChanged =
         roleRef.current !== '' &&
         (roleRef.current !== nextRole || usernameRef.current !== nextUsername);
+      if (principalChanged) {
+        // Advance the epoch BEFORE updating principal/notifying so any in-flight request from the
+        // previous account is immediately aborted and never replayed under the new principal.
+        sessionCoordinator.bumpEpoch();
+        setSessionVersion((v) => v + 1);
+      }
       syncPrincipal(nextUsername, nextRole, res.emailVerified !== false);
       setIsBootstrapDone(true);
       if (principalChanged) {
@@ -373,10 +388,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void bootstrap().catch(() => undefined);
   }, [bootstrap]);
 
+  const sessionKey = `${role}:${username}:${sessionVersion}`;
+
   const value = useMemo<AuthContextValue>(
     () => ({
       username,
       role,
+      sessionKey,
       emailVerified,
       isLoggedIn,
       isBootstrapDone,
@@ -396,6 +414,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [
       username,
       role,
+      sessionKey,
       emailVerified,
       isLoggedIn,
       isBootstrapDone,

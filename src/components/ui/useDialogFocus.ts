@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -25,6 +25,11 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
  * - Closes the dialog on Escape.
  */
 export function useDialogFocus(dialogRef: RefObject<HTMLElement | null>, onClose: () => void) {
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   useEffect(() => {
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -39,7 +44,7 @@ export function useDialogFocus(dialogRef: RefObject<HTMLElement | null>, onClose
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
 
@@ -74,5 +79,5 @@ export function useDialogFocus(dialogRef: RefObject<HTMLElement | null>, onClose
         previouslyFocused.focus();
       }
     };
-  }, [dialogRef, onClose]);
+  }, [dialogRef]);
 }

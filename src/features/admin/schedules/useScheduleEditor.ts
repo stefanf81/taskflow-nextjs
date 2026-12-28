@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Barber, BarberTimeOff, ScheduleDay } from '@/types/api';
 import { barbersApi } from '@/lib/api/endpoints';
-import { extractApiError } from '@/lib/api/validation';
+import { ApiError, extractApiError } from '@/lib/api/validation';
 
 export const WEEKDAYS = [
   { dayOfWeek: 1, label: 'Monday' },
@@ -61,8 +61,8 @@ interface UseScheduleEditorOptions {
 }
 
 /**
- * Owns barber roster, per-barber weekly schedule, time-off list, and conflict-bound confirmation
- * flows so ordinary form submissions can NEVER implicitly cancel customer appointments.
+ * Owns barber roster, per-barber weekly schedule, time-off list, revision-conflict recovery, and
+ * generation-bound mutations so switching barbers mid-flight never overwrites the selected barber.
  */
 export function useScheduleEditor({
   reloadShopInfo,
@@ -76,6 +76,7 @@ export function useScheduleEditor({
   const [detailsStatus, setDetailsStatus] = useState<DetailsStatus>('idle');
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [revision, setRevision] = useState('');
+  const [revisionConflict, setRevisionConflict] = useState(false);
   const [dayRows, setDayRows] = useState<DayRow[]>([]);
   const [timeOffList, setTimeOffList] = useState<BarberTimeOff[]>([]);
 
@@ -86,6 +87,12 @@ export function useScheduleEditor({
 
   const rosterAbortRef = useRef<AbortController | null>(null);
   const detailsAbortRef = useRef<AbortController | null>(null);
+  const selectedBarberIdRef = useRef<number | null>(null);
+  const detailsGenerationRef = useRef(0);
+
+  const isCurrentContext = useCallback((barberId: number, generation: number) => {
+    return selectedBarberIdRef.current === barberId && detailsGenerationRef.current === generation;
+  }, []);
 
   const loadBarbers = useCallback(async () => {
     rosterAbortRef.current?.abort();
@@ -96,7 +103,11 @@ export function useScheduleEditor({
       const list = await barbersApi.listAdmin(controller.signal);
       if (controller.signal.aborted) return;
       setBarbers(list);
-      setSelectedBarberIdState((prev) => prev ?? list[0]?.id ?? null);
+      setSelectedBarberIdState((prev) => {
+        const next = prev ?? list[0]?.id ?? null;
+        selectedBarberIdRef.current = next;
+        return next;
+      });
       setRosterLoading(false);
     } catch (err: unknown) {
       if (controller.signal.aborted) return;
@@ -105,47 +116,58 @@ export function useScheduleEditor({
     }
   }, [setErrorMessage]);
 
-  const loadBarberDetails = useCallback(async (barberId: number) => {
-    detailsAbortRef.current?.abort();
-    const controller = new AbortController();
-    detailsAbortRef.current = controller;
+  const loadBarberDetails = useCallback(
+    async (barberId: number) => {
+      // Never let an obsolete reload for a non-selected barber cancel the active barber's request.
+      if (selectedBarberIdRef.current !== null && selectedBarberIdRef.current !== barberId) {
+        return;
+      }
+      detailsAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailsAbortRef.current = controller;
+      const generation = ++detailsGenerationRef.current;
 
-    // Immediately clear stale state from the previous barber before awaiting the new response.
-    setDetailsStatus('loading');
-    setDetailsError(null);
-    setScheduleConflicts(null);
-    setTimeOffConflicts(null);
-    setDayRows([]);
-    setTimeOffList([]);
-    setRevision('');
+      // Immediately clear stale state from the previous barber before awaiting the new response.
+      setDetailsStatus('loading');
+      setDetailsError(null);
+      setScheduleConflicts(null);
+      setTimeOffConflicts(null);
+      setRevisionConflict(false);
+      setSavingSchedule(false);
+      setSavingTimeOff(false);
+      setDayRows([]);
+      setTimeOffList([]);
+      setRevision('');
 
-    try {
-      const [schedule, timeOff] = await Promise.all([
-        barbersApi.getSchedule(barberId, controller.signal),
-        barbersApi.listTimeOff(barberId, controller.signal),
-      ]);
-      if (controller.signal.aborted) return;
-      setRevision(schedule.revision);
-      setDayRows(
-        WEEKDAYS.map((w) => {
-          const match = schedule.days.find((d) => d.dayOfWeek === w.dayOfWeek);
-          return {
-            dayOfWeek: w.dayOfWeek,
-            enabled: Boolean(match),
-            opens: match?.opens ?? '09:00',
-            closes: match?.closes ?? '17:00',
-          };
-        }),
-      );
-      setTimeOffList(timeOff);
-      setDetailsStatus('ready');
-    } catch (err: unknown) {
-      if (controller.signal.aborted) return;
-      const msg = extractApiError(err, 'Could not load barber schedule.');
-      setDetailsError(msg);
-      setDetailsStatus('error');
-    }
-  }, []);
+      try {
+        const [schedule, timeOff] = await Promise.all([
+          barbersApi.getSchedule(barberId, controller.signal),
+          barbersApi.listTimeOff(barberId, controller.signal),
+        ]);
+        if (controller.signal.aborted || !isCurrentContext(barberId, generation)) return;
+        setRevision(schedule.revision);
+        setDayRows(
+          WEEKDAYS.map((w) => {
+            const match = schedule.days.find((d) => d.dayOfWeek === w.dayOfWeek);
+            return {
+              dayOfWeek: w.dayOfWeek,
+              enabled: Boolean(match),
+              opens: match?.opens ?? '09:00',
+              closes: match?.closes ?? '17:00',
+            };
+          }),
+        );
+        setTimeOffList(timeOff);
+        setDetailsStatus('ready');
+      } catch (err: unknown) {
+        if (controller.signal.aborted || !isCurrentContext(barberId, generation)) return;
+        const msg = extractApiError(err, 'Could not load barber schedule.');
+        setDetailsError(msg);
+        setDetailsStatus('error');
+      }
+    },
+    [isCurrentContext],
+  );
 
   useEffect(() => {
     let active = true;
@@ -159,6 +181,7 @@ export function useScheduleEditor({
   }, [loadBarbers]);
 
   useEffect(() => {
+    selectedBarberIdRef.current = selectedBarberId;
     if (selectedBarberId === null) return;
     let active = true;
     void Promise.resolve().then(() => {
@@ -171,6 +194,8 @@ export function useScheduleEditor({
   }, [selectedBarberId, loadBarberDetails]);
 
   const selectBarber = useCallback((id: number) => {
+    selectedBarberIdRef.current = id;
+    detailsGenerationRef.current += 1;
     setSelectedBarberIdState(id);
   }, []);
 
@@ -179,24 +204,35 @@ export function useScheduleEditor({
     setScheduleConflicts(null);
   }, []);
 
+  const reloadAfterConflict = useCallback(async () => {
+    if (selectedBarberId === null) return;
+    setRevisionConflict(false);
+    setErrorMessage(null);
+    await loadBarberDetails(selectedBarberId);
+  }, [selectedBarberId, loadBarberDetails, setErrorMessage]);
+
   /**
    * Ordinary Save Schedule action: ALWAYS previews first and NEVER cancels conflicts without
    * explicit confirmation via `confirmSaveSchedule`.
    */
   const previewAndSaveSchedule = useCallback(async () => {
     if (selectedBarberId === null || detailsStatus !== 'ready') return;
+    const targetBarberId = selectedBarberId;
+    const generation = detailsGenerationRef.current;
     setErrorMessage(null);
+    setRevisionConflict(false);
     setSavingSchedule(true);
     const days = buildScheduleDays(dayRows);
-    const fingerprint = scheduleFingerprint(selectedBarberId, revision, days);
+    const fingerprint = scheduleFingerprint(targetBarberId, revision, days);
     try {
-      const preview = await barbersApi.previewSchedule(selectedBarberId, {
+      const preview = await barbersApi.previewSchedule(targetBarberId, {
         days,
         expectedRevision: revision,
       });
+      if (!isCurrentContext(targetBarberId, generation)) return;
       if (preview.conflictCount > 0) {
         setScheduleConflicts({
-          barberId: selectedBarberId,
+          barberId: targetBarberId,
           fingerprint,
           count: preview.conflictCount,
           token: preview.conflictsRevision,
@@ -204,19 +240,32 @@ export function useScheduleEditor({
         return;
       }
 
-      const updated = await barbersApi.updateSchedule(selectedBarberId, {
+      const updated = await barbersApi.updateSchedule(targetBarberId, {
         days,
         expectedRevision: revision,
         cancelConflictingAppointments: false,
       });
+      if (!isCurrentContext(targetBarberId, generation)) return;
       setRevision(updated.revision);
       setScheduleConflicts(null);
       await reloadShopInfo();
+      if (!isCurrentContext(targetBarberId, generation)) return;
       setSuccessMessage('Weekly schedule saved.');
     } catch (err) {
-      setErrorMessage(extractApiError(err, 'Could not update schedule.'));
+      if (!isCurrentContext(targetBarberId, generation)) return;
+      if (err instanceof ApiError && err.status === 409) {
+        setRevisionConflict(true);
+        setScheduleConflicts(null);
+        setErrorMessage(
+          'This barber’s schedule was updated elsewhere. Reload the latest schedule before saving again.',
+        );
+      } else {
+        setErrorMessage(extractApiError(err, 'Could not update schedule.'));
+      }
     } finally {
-      setSavingSchedule(false);
+      if (isCurrentContext(targetBarberId, generation)) {
+        setSavingSchedule(false);
+      }
     }
   }, [
     selectedBarberId,
@@ -224,16 +273,19 @@ export function useScheduleEditor({
     dayRows,
     revision,
     reloadShopInfo,
+    isCurrentContext,
     setErrorMessage,
     setSuccessMessage,
   ]);
 
   const confirmSaveSchedule = useCallback(async () => {
     if (selectedBarberId === null || !scheduleConflicts) return;
+    const targetBarberId = selectedBarberId;
+    const generation = detailsGenerationRef.current;
     const days = buildScheduleDays(dayRows);
-    const fingerprint = scheduleFingerprint(selectedBarberId, revision, days);
+    const fingerprint = scheduleFingerprint(targetBarberId, revision, days);
     if (
-      scheduleConflicts.barberId !== selectedBarberId ||
+      scheduleConflicts.barberId !== targetBarberId ||
       scheduleConflicts.fingerprint !== fingerprint
     ) {
       setScheduleConflicts(null);
@@ -242,26 +294,39 @@ export function useScheduleEditor({
     }
 
     setErrorMessage(null);
+    setRevisionConflict(false);
     setSavingSchedule(true);
     try {
       const cancelledCount = scheduleConflicts.count;
-      const updated = await barbersApi.updateSchedule(selectedBarberId, {
+      const updated = await barbersApi.updateSchedule(targetBarberId, {
         days,
         expectedRevision: revision,
         expectedConflicts: scheduleConflicts.token,
         cancelConflictingAppointments: true,
       });
+      if (!isCurrentContext(targetBarberId, generation)) return;
       setRevision(updated.revision);
       setScheduleConflicts(null);
       await reloadShopInfo();
+      if (!isCurrentContext(targetBarberId, generation)) return;
       setSuccessMessage(
         `Weekly schedule saved. ${cancelledCount} conflicting ${cancelledCount === 1 ? 'appointment' : 'appointments'} cancelled.`,
       );
     } catch (err) {
+      if (!isCurrentContext(targetBarberId, generation)) return;
       setScheduleConflicts(null);
-      setErrorMessage(extractApiError(err, 'Could not update schedule.'));
+      if (err instanceof ApiError && err.status === 409) {
+        setRevisionConflict(true);
+        setErrorMessage(
+          'This barber’s schedule or bookings changed since your preview. Reload the latest schedule and re-check conflicts.',
+        );
+      } else {
+        setErrorMessage(extractApiError(err, 'Could not update schedule.'));
+      }
     } finally {
-      setSavingSchedule(false);
+      if (isCurrentContext(targetBarberId, generation)) {
+        setSavingSchedule(false);
+      }
     }
   }, [
     selectedBarberId,
@@ -269,6 +334,7 @@ export function useScheduleEditor({
     dayRows,
     revision,
     reloadShopInfo,
+    isCurrentContext,
     setErrorMessage,
     setSuccessMessage,
   ]);
@@ -280,6 +346,8 @@ export function useScheduleEditor({
   const previewAndAddTimeOff = useCallback(
     async (startDate: string, endDate: string, reason: string): Promise<boolean> => {
       if (selectedBarberId === null || detailsStatus !== 'ready') return false;
+      const targetBarberId = selectedBarberId;
+      const generation = detailsGenerationRef.current;
       setErrorMessage(null);
       setSavingTimeOff(true);
       const basePayload = {
@@ -287,13 +355,14 @@ export function useScheduleEditor({
         endDate,
         ...(reason.trim() ? { reason: reason.trim() } : {}),
       };
-      const fingerprint = timeOffFingerprint(selectedBarberId, startDate, endDate, reason);
+      const fingerprint = timeOffFingerprint(targetBarberId, startDate, endDate, reason);
 
       try {
-        const preview = await barbersApi.previewTimeOff(selectedBarberId, basePayload);
+        const preview = await barbersApi.previewTimeOff(targetBarberId, basePayload);
+        if (!isCurrentContext(targetBarberId, generation)) return false;
         if (preview.conflictCount > 0) {
           setTimeOffConflicts({
-            barberId: selectedBarberId,
+            barberId: targetBarberId,
             fingerprint,
             count: preview.conflictCount,
             token: preview.conflictsRevision,
@@ -301,27 +370,40 @@ export function useScheduleEditor({
           return false;
         }
 
-        await barbersApi.addTimeOff(selectedBarberId, basePayload);
+        await barbersApi.addTimeOff(targetBarberId, basePayload);
+        if (!isCurrentContext(targetBarberId, generation)) return false;
         setTimeOffConflicts(null);
         setSuccessMessage('Time-off entry added.');
-        await loadBarberDetails(selectedBarberId);
+        await loadBarberDetails(targetBarberId);
         return true;
       } catch (err) {
+        if (!isCurrentContext(targetBarberId, generation)) return false;
         setErrorMessage(extractApiError(err, 'Could not save time-off entry.'));
         return false;
       } finally {
-        setSavingTimeOff(false);
+        if (isCurrentContext(targetBarberId, generation)) {
+          setSavingTimeOff(false);
+        }
       }
     },
-    [selectedBarberId, detailsStatus, loadBarberDetails, setErrorMessage, setSuccessMessage],
+    [
+      selectedBarberId,
+      detailsStatus,
+      loadBarberDetails,
+      isCurrentContext,
+      setErrorMessage,
+      setSuccessMessage,
+    ],
   );
 
   const confirmAddTimeOff = useCallback(
     async (startDate: string, endDate: string, reason: string): Promise<boolean> => {
       if (selectedBarberId === null || !timeOffConflicts) return false;
-      const fingerprint = timeOffFingerprint(selectedBarberId, startDate, endDate, reason);
+      const targetBarberId = selectedBarberId;
+      const generation = detailsGenerationRef.current;
+      const fingerprint = timeOffFingerprint(targetBarberId, startDate, endDate, reason);
       if (
-        timeOffConflicts.barberId !== selectedBarberId ||
+        timeOffConflicts.barberId !== targetBarberId ||
         timeOffConflicts.fingerprint !== fingerprint
       ) {
         setTimeOffConflicts(null);
@@ -333,42 +415,57 @@ export function useScheduleEditor({
       setSavingTimeOff(true);
       const cancelledCount = timeOffConflicts.count;
       try {
-        await barbersApi.addTimeOff(selectedBarberId, {
+        await barbersApi.addTimeOff(targetBarberId, {
           startDate,
           endDate,
           ...(reason.trim() ? { reason: reason.trim() } : {}),
           expectedConflicts: timeOffConflicts.token,
         });
+        if (!isCurrentContext(targetBarberId, generation)) return false;
         setTimeOffConflicts(null);
         setSuccessMessage(
           `Time-off added. ${cancelledCount} conflicting ${cancelledCount === 1 ? 'appointment' : 'appointments'} cancelled and affected customers notified.`,
         );
-        await loadBarberDetails(selectedBarberId);
+        await loadBarberDetails(targetBarberId);
         return true;
       } catch (err) {
+        if (!isCurrentContext(targetBarberId, generation)) return false;
         setTimeOffConflicts(null);
         setErrorMessage(extractApiError(err, 'Could not save time-off entry.'));
         return false;
       } finally {
-        setSavingTimeOff(false);
+        if (isCurrentContext(targetBarberId, generation)) {
+          setSavingTimeOff(false);
+        }
       }
     },
-    [selectedBarberId, timeOffConflicts, loadBarberDetails, setErrorMessage, setSuccessMessage],
+    [
+      selectedBarberId,
+      timeOffConflicts,
+      loadBarberDetails,
+      isCurrentContext,
+      setErrorMessage,
+      setSuccessMessage,
+    ],
   );
 
   const deleteTimeOff = useCallback(
     async (timeOffId: number) => {
       if (selectedBarberId === null) return;
+      const targetBarberId = selectedBarberId;
+      const generation = detailsGenerationRef.current;
       setErrorMessage(null);
       try {
-        await barbersApi.deleteTimeOff(selectedBarberId, timeOffId);
+        await barbersApi.deleteTimeOff(targetBarberId, timeOffId);
+        if (!isCurrentContext(targetBarberId, generation)) return;
         setSuccessMessage('Time-off entry removed.');
-        await loadBarberDetails(selectedBarberId);
+        await loadBarberDetails(targetBarberId);
       } catch (err) {
+        if (!isCurrentContext(targetBarberId, generation)) return;
         setErrorMessage(extractApiError(err, 'Could not delete time-off entry.'));
       }
     },
-    [selectedBarberId, loadBarberDetails, setErrorMessage, setSuccessMessage],
+    [selectedBarberId, loadBarberDetails, isCurrentContext, setErrorMessage, setSuccessMessage],
   );
 
   return {
@@ -380,6 +477,8 @@ export function useScheduleEditor({
     detailsStatus: selectedBarberId === null ? 'idle' : detailsStatus,
     detailsError,
     loadBarberDetails,
+    revisionConflict,
+    reloadAfterConflict,
     dayRows,
     updateDayRow,
     timeOffList,

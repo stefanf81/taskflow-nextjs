@@ -4,9 +4,11 @@ import { useState, type FormEvent } from 'react';
 import { normalizePublicId } from '@taskflow/domain';
 import { appointmentsApi, reviewsApi } from '@/lib/api/endpoints';
 import { extractApiError } from '@/lib/api/validation';
+import { usePublicRatings } from '@/lib/shop/public-ratings-context';
 import { formatLocalDate, formatTime12Hour } from '@/lib/time-utils';
 import { Alert } from '@/components/ui/Alert';
 import { Button } from '@/components/ui/Button';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Icon } from '@/components/ui/Icon';
 import { calendarXIcon } from '@/components/ui/icons/calendar-x';
 import { repeatIcon } from '@/components/ui/icons/repeat';
@@ -17,12 +19,14 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 type ActionTab = 'cancel' | 'reschedule' | 'review';
 
 export function PostBookingActions() {
+  const { refreshRatings } = usePublicRatings();
   const [tab, setTab] = useState<ActionTab>('reschedule');
   const [publicId, setPublicId] = useState('');
   const [email, setEmail] = useState('');
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
   const [showPicker, setShowPicker] = useState(false);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -32,7 +36,7 @@ export function PostBookingActions() {
     setSuccessMessage(null);
   }
 
-  async function handleCancel(event: FormEvent) {
+  function handleRequestCancel(event: FormEvent) {
     event.preventDefault();
     resetMessages();
     const id = normalizePublicId(publicId);
@@ -40,12 +44,21 @@ export function PostBookingActions() {
       setErrorMessage('Please enter your booking reference (e.g. TF-0042).');
       return;
     }
+    setPublicId(id);
+    setConfirmCancelId(id);
+  }
+
+  async function handleConfirmCancel() {
+    if (!confirmCancelId) return;
+    resetMessages();
     setSubmitting(true);
     try {
-      await appointmentsApi.publicCancel(id, email.trim());
-      setSuccessMessage(`Booking ${id} has been cancelled.`);
+      await appointmentsApi.publicCancel(confirmCancelId, email.trim());
+      setSuccessMessage(`Booking ${confirmCancelId} has been cancelled.`);
+      setConfirmCancelId(null);
       setPublicId('');
     } catch (err) {
+      setConfirmCancelId(null);
       setErrorMessage(extractApiError(err, 'Could not cancel this booking. Check your details.'));
     } finally {
       setSubmitting(false);
@@ -100,6 +113,7 @@ export function PostBookingActions() {
         rating,
         ...(comment.trim() ? { comment: comment.trim() } : {}),
       });
+      refreshRatings();
       setSuccessMessage('Thank you! Your review has been submitted.');
       setComment('');
       setPublicId('');
@@ -223,7 +237,10 @@ export function PostBookingActions() {
         ) : null}
 
         {tab === 'cancel' ? (
-          <form onSubmit={handleCancel} className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+          <form
+            onSubmit={handleRequestCancel}
+            className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end"
+          >
             <div>
               <label
                 htmlFor="cancel-id"
@@ -350,6 +367,17 @@ export function PostBookingActions() {
           </form>
         ) : null}
       </div>
+
+      {confirmCancelId ? (
+        <ConfirmDialog
+          title="Cancel Booking"
+          description={`Cancel booking ${confirmCancelId} for ${email.trim()}? This cannot be undone.`}
+          confirmLabel="Confirm Cancellation"
+          busy={submitting}
+          onConfirm={() => void handleConfirmCancel()}
+          onCancel={() => setConfirmCancelId(null)}
+        />
+      ) : null}
     </section>
   );
 }

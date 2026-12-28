@@ -2,6 +2,60 @@ import { NextResponse, type NextRequest } from 'next/server';
 
 const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8080';
 const MAX_PROXY_BODY_BYTES = 64 * 1024;
+const UPSTREAM_TIMEOUT_MS = 30_000;
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Payload Too Large');
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+/**
+ * Reads the incoming request body incrementally, cancelling the stream the instant the byte count
+ * exceeds `maxBytes` so large chunked/unknown-length payloads are never buffered into memory.
+ */
+async function readBoundedBody(
+  request: NextRequest,
+  maxBytes: number,
+): Promise<Uint8Array | undefined> {
+  if (!request.body) {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > maxBytes) throw new PayloadTooLargeError();
+    return buf.byteLength > 0 ? new Uint8Array(buf) : undefined;
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new PayloadTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (total === 0) return undefined;
+  if (chunks.length === 1) return chunks[0];
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
 
 /** Hop-by-hop headers that must never be forwarded across proxy boundaries (RFC 9110 §7.6.1). */
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
@@ -169,18 +223,23 @@ export async function proxyApiRequest(
   }
 
   try {
-    const body = hasBody ? await request.arrayBuffer() : undefined;
-    if (body && body.byteLength > MAX_PROXY_BODY_BYTES) {
-      return problemResponse(413, 'Payload Too Large');
-    }
+    const body = hasBody ? await readBoundedBody(request, MAX_PROXY_BODY_BYTES) : undefined;
+
+    const timeoutSignal = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+    const signal =
+      typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([request.signal, timeoutSignal])
+        : request.signal;
 
     const upstream = await fetch(targetUrl, {
       method,
       headers: buildForwardHeaders(request),
-      body: body && body.byteLength > 0 ? body : undefined,
+      body: body
+        ? (body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer)
+        : undefined,
       redirect: 'manual',
       cache: 'no-store',
-      signal: request.signal,
+      signal,
     });
 
     const responseHeaders = buildResponseHeaders(upstream.headers);
@@ -192,13 +251,19 @@ export async function proxyApiRequest(
       });
     }
 
-    const responseBody = await upstream.arrayBuffer();
-    return new Response(responseBody, {
+    // Stream upstream responses directly instead of buffering the entire payload in memory.
+    return new Response(upstream.body, {
       status: upstream.status,
       statusText: upstream.statusText,
       headers: responseHeaders,
     });
   } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return problemResponse(413, 'Payload Too Large');
+    }
+    if (err instanceof Error && err.name === 'TimeoutError') {
+      return problemResponse(504, 'Gateway Timeout');
+    }
     const isAbort = err instanceof Error && err.name === 'AbortError';
     if (isAbort) {
       return new NextResponse(null, { status: 499 });

@@ -8,6 +8,7 @@ import { formatUsd } from '@/lib/format';
 import { useShopClock } from '@/lib/shop/shop-context';
 import { useFlash } from '@/lib/ui/flash-context';
 import { Button } from '@/components/ui/Button';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 
 export function AdminServicesTab() {
@@ -42,6 +43,10 @@ export function AdminServicesTab() {
   const [prodSize, setProdSize] = useState('');
   const [prodOrder, setProdOrder] = useState('0');
   const [savingProduct, setSavingProduct] = useState(false);
+  const [confirmRetire, setConfirmRetire] = useState<ServiceItem | null>(null);
+  const [confirmDeleteProduct, setConfirmDeleteProduct] = useState<RetailProductResponse | null>(
+    null,
+  );
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -138,6 +143,7 @@ export function AdminServicesTab() {
     setErrorMessage(null);
     try {
       await catalogApi.retireService(service.id);
+      setConfirmRetire(null);
       setSuccessMessage(`Service "${service.name}" retired.`);
       await loadAll();
     } catch (err) {
@@ -197,6 +203,7 @@ export function AdminServicesTab() {
     setErrorMessage(null);
     try {
       await catalogApi.deleteProduct(product.id);
+      setConfirmDeleteProduct(null);
       setSuccessMessage(`Product "${product.name}" deleted.`);
       await loadAll();
     } catch (err) {
@@ -338,11 +345,7 @@ export function AdminServicesTab() {
                   >
                     Edit
                   </Button>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={() => void handleRetireService(service)}
-                  >
+                  <Button variant="danger" size="sm" onClick={() => setConfirmRetire(service)}>
                     Retire
                   </Button>
                 </div>
@@ -476,11 +479,7 @@ export function AdminServicesTab() {
                 >
                   Edit
                 </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  onClick={() => void handleDeleteProduct(product)}
-                >
+                <Button variant="danger" size="sm" onClick={() => setConfirmDeleteProduct(product)}>
                   Delete
                 </Button>
               </div>
@@ -488,6 +487,26 @@ export function AdminServicesTab() {
           ))}
         </div>
       </section>
+
+      {confirmRetire ? (
+        <ConfirmDialog
+          title="Retire Service"
+          description={`Retire "${confirmRetire.name}" from the public booking menu? Existing appointments are unaffected and you can restore it later.`}
+          confirmLabel="Retire Service"
+          onConfirm={() => void handleRetireService(confirmRetire)}
+          onCancel={() => setConfirmRetire(null)}
+        />
+      ) : null}
+
+      {confirmDeleteProduct ? (
+        <ConfirmDialog
+          title="Delete Product"
+          description={`Permanently remove "${confirmDeleteProduct.name}" from the retail catalog?`}
+          confirmLabel="Delete Product"
+          onConfirm={() => void handleDeleteProduct(confirmDeleteProduct)}
+          onCancel={() => setConfirmDeleteProduct(null)}
+        />
+      ) : null}
     </div>
   );
 }

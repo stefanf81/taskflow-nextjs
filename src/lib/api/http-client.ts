@@ -33,17 +33,62 @@ export class SessionChangedError extends Error {
   }
 }
 
+function parseRetryAfterSeconds(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+  }
+  const timestamp = Date.parse(trimmed);
+  if (!Number.isNaN(timestamp)) {
+    const delta = Math.ceil((timestamp - Date.now()) / 1000);
+    return Math.max(0, delta);
+  }
+  return null;
+}
+
 class SessionCoordinator {
   epoch = 0;
   renewals = 0;
+  private sessionAbortController = new AbortController();
   private inflightRenewal: { epoch: number; promise: Promise<LoginResponse> } | null = null;
+  private inflightCsrf: { epoch: number; promise: Promise<void> } | null = null;
   private unauthorizedListeners = new Set<UnauthorizedListener>();
   private sessionRenewedListeners = new Set<SessionRenewedListener>();
   private sessionChangedListeners = new Set<SessionChangedListener>();
 
+  get sessionSignal(): AbortSignal {
+    return this.sessionAbortController.signal;
+  }
+
   bumpEpoch(): void {
     this.epoch += 1;
     this.inflightRenewal = null;
+    this.inflightCsrf = null;
+    this.sessionAbortController.abort();
+    this.sessionAbortController = new AbortController();
+  }
+
+  async ensureCsrfToken(): Promise<void> {
+    if (getXsrfToken()) return;
+    if (this.inflightCsrf && this.inflightCsrf.epoch === this.epoch) {
+      return this.inflightCsrf.promise;
+    }
+    const startedUnder = this.epoch;
+    const promise = executeFetch('/api/v1/auth/csrf', {
+      method: 'GET',
+      isPublic: true,
+    }).then(() => undefined);
+    const entry = { epoch: startedUnder, promise };
+    this.inflightCsrf = entry;
+    try {
+      await promise;
+    } finally {
+      if (this.inflightCsrf === entry) {
+        this.inflightCsrf = null;
+      }
+    }
   }
 
   onUnauthorized(listener: UnauthorizedListener): () => void {
@@ -154,7 +199,11 @@ async function parseResponseBody(response: Response): Promise<unknown> {
   }
 }
 
-async function executeFetch(url: string, options: RequestOptions = {}): Promise<unknown> {
+async function executeFetch(
+  url: string,
+  options: RequestOptions = {},
+  boundEpoch?: number,
+): Promise<unknown> {
   const method = (options.method ?? 'GET').toUpperCase();
   const headers = new Headers(options.headers);
   headers.set('Accept', 'application/json');
@@ -176,12 +225,27 @@ async function executeFetch(url: string, options: RequestOptions = {}): Promise<
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onExternalAbort = () => controller.abort();
+  const sessionSignal = !options.isPublic ? sessionCoordinator.sessionSignal : null;
+
+  if (boundEpoch !== undefined && !options.isPublic && sessionCoordinator.epoch !== boundEpoch) {
+    clearTimeout(timer);
+    throw new SessionChangedError();
+  }
+
   if (options.signal) {
     if (options.signal.aborted) {
       clearTimeout(timer);
       throw new ApiError(0, null, 'Request aborted');
     }
     options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  if (sessionSignal) {
+    if (sessionSignal.aborted) {
+      clearTimeout(timer);
+      if (options.signal) options.signal.removeEventListener('abort', onExternalAbort);
+      throw new SessionChangedError();
+    }
+    sessionSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
   try {
@@ -193,18 +257,35 @@ async function executeFetch(url: string, options: RequestOptions = {}): Promise<
       signal: controller.signal,
     });
 
+    if (boundEpoch !== undefined && !options.isPublic && sessionCoordinator.epoch !== boundEpoch) {
+      throw new SessionChangedError();
+    }
+
     const data = method === 'HEAD' ? undefined : await parseResponseBody(response);
+
+    if (boundEpoch !== undefined && !options.isPublic && sessionCoordinator.epoch !== boundEpoch) {
+      throw new SessionChangedError();
+    }
+
     if (!response.ok) {
-      throw new ApiError(response.status, data);
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      throw new ApiError(response.status, data, undefined, retryAfterSeconds);
     }
     return data;
   } catch (err) {
+    if (err instanceof SessionChangedError) throw err;
+    if (boundEpoch !== undefined && !options.isPublic && sessionCoordinator.epoch !== boundEpoch) {
+      throw new SessionChangedError();
+    }
     if (err instanceof ApiError) throw err;
     throw new ApiError(0, null);
   } finally {
     clearTimeout(timer);
     if (options.signal) {
       options.signal.removeEventListener('abort', onExternalAbort);
+    }
+    if (sessionSignal) {
+      sessionSignal.removeEventListener('abort', onExternalAbort);
     }
   }
 }
@@ -222,7 +303,7 @@ export async function apiRequest<T = unknown>(
   const sessionUnchanged = () => sessionCoordinator.epoch === sentUnder;
 
   try {
-    return (await executeFetch(url, options)) as T;
+    return (await executeFetch(url, options, sentUnder)) as T;
   } catch (err) {
     if (
       !(err instanceof ApiError) ||
@@ -254,12 +335,12 @@ export async function apiRequest<T = unknown>(
     }
 
     if (!sessionUnchanged()) {
-      throw err;
+      throw new SessionChangedError();
     }
 
     // Replay once; executeFetch re-reads the freshest XSRF-TOKEN cookie automatically.
     try {
-      return (await executeFetch(url, options)) as T;
+      return (await executeFetch(url, options, sentUnder)) as T;
     } catch (replayErr) {
       if (replayErr instanceof ApiError && replayErr.status === 401 && sessionUnchanged()) {
         sessionCoordinator.notifyUnauthorized();

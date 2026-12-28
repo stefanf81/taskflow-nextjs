@@ -1,11 +1,11 @@
 name: Publish Docker Image
 
 # Manually-triggered release publication workflow matching taskflow-enterprise's promotion model:
-#   1. Validates operator-supplied tag and runs full quality checks (contracts, lint, tests, build).
+#   1. Validates operator-supplied tag and runs full quality checks (contracts, lint, tests, build, E2E).
 #   2. Builds multi-arch prod image and pushes ONLY to a temporary staging tag (:<tag>-scan).
-#   3. Scans the exact pushed digest with Trivy in a separate read-only job (hard gate).
-#   4. Attests build provenance on the scanned digest and promotes that exact digest to :<tag>
-#      (and :latest only for scanned builds from main), then verifies bit-for-bit digest identity.
+#   3. Scans BOTH linux/amd64 and linux/arm64 digests with Trivy and smoke-tests the candidate (hard gate).
+#   4. Attests build provenance on the verified digest and promotes that exact digest to :<tag>
+#      (and :latest only for builds from main), then verifies bit-for-bit digest identity.
 
 on:
   workflow_dispatch:
@@ -14,10 +14,6 @@ on:
         description: Release tag (defaults to the triggering commit SHA; cannot be latest or *-scan)
         type: string
         default: ''
-      skip_scan:
-        description: Skip Trivy gate (never promotes :latest when true)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -64,10 +60,10 @@ jobs:
           echo "image_tag=${tag}" >> "$GITHUB_OUTPUT"
 
   quality:
-    name: Release Quality Gate
+    name: Release Quality & E2E Gate
     needs: [resolve]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,6 +80,12 @@ jobs:
 
       - name: Verify contracts, lint, tests & production build
         run: npm run verify:all
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E & Accessibility suite
+        run: npm run e2e
 
   push-candidate:
     name: Build & Push Staging Candidate
@@ -131,17 +133,19 @@ jobs:
           sbom: true
 
   scan:
-    name: Scan Candidate Digest (Trivy)
+    name: Scan Multi-Arch Candidate & Smoke Test
     needs: [resolve, push-candidate]
-    if: ${{ !inputs.skip_scan }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: read
     outputs:
       scanned_digest: ${{ steps.record.outputs.digest }}
     steps:
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Log in to GHCR (read-only)
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -149,14 +153,63 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve per-architecture manifest digests
+        id: arch
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          DIGEST: ${{ needs.push-candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          raw="$(docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --raw)"
+          amd64="$(node -e '
+            const m = JSON.parse(process.argv[1]);
+            const entry = (m.manifests || []).find(x => x.platform?.os === "linux" && x.platform?.architecture === "amd64");
+            if (!entry?.digest) process.exit(1);
+            console.log(entry.digest);
+          ' "$raw")"
+          arm64="$(node -e '
+            const m = JSON.parse(process.argv[1]);
+            const entry = (m.manifests || []).find(x => x.platform?.os === "linux" && x.platform?.architecture === "arm64");
+            if (!entry?.digest) process.exit(1);
+            console.log(entry.digest);
+          ' "$raw")"
+          echo "amd64=${amd64}" >> "$GITHUB_OUTPUT"
+          echo "arm64=${arm64}" >> "$GITHUB_OUTPUT"
+
       - name: Scan linux/amd64 candidate with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ needs.resolve.outputs.image }}@${{ needs.push-candidate.outputs.digest }}
+          image-ref: ${{ needs.resolve.outputs.image }}@${{ steps.arch.outputs.amd64 }}
           format: table
           exit-code: '1'
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+
+      - name: Scan linux/arm64 candidate with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ needs.resolve.outputs.image }}@${{ steps.arch.outputs.arm64 }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Smoke-test linux/amd64 candidate container
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          AMD64_DIGEST: ${{ steps.arch.outputs.amd64 }}
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d --read-only --tmpfs /tmp -p 127.0.0.1:3000:3000 -e SITE_URL=https://smoke.example.test "${IMAGE}@${AMD64_DIGEST}")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/robots.txt | grep -q 'https://smoke.example.test/sitemap.xml'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$cid"
+          exit 1
 
       - name: Record verified digest
         id: record
@@ -167,7 +220,7 @@ jobs:
   promote:
     name: Attest & Promote Verified Digest
     needs: [resolve, push-candidate, scan]
-    if: ${{ !cancelled() && needs.push-candidate.result == 'success' && (needs.scan.result == 'success' || inputs.skip_scan) }}
+    if: ${{ !cancelled() && needs.push-candidate.result == 'success' && needs.scan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -177,7 +230,6 @@ jobs:
       attestations: write
     steps:
       - name: Verify scanned digest matches built digest
-        if: ${{ !inputs.skip_scan }}
         env:
           BUILT: ${{ needs.push-candidate.outputs.digest }}
           SCANNED: ${{ needs.scan.outputs.scanned_digest }}
@@ -198,6 +250,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Reject overwriting an existing release tag
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          TAG: ${{ needs.resolve.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if docker buildx imagetools inspect "${IMAGE}:${TAG}" >/dev/null 2>&1; then
+            echo "::error::Release tag ${IMAGE}:${TAG} already exists; refusing to overwrite an immutable release tag."
+            exit 1
+          fi
+
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -211,7 +274,6 @@ jobs:
           TAG: ${{ needs.resolve.outputs.image_tag }}
           DIGEST: ${{ needs.push-candidate.outputs.digest }}
           REF: ${{ github.ref }}
-          SKIP_SCAN: ${{ inputs.skip_scan }}
         run: |
           set -euo pipefail
           docker buildx imagetools create -t "${IMAGE}:${TAG}" "${IMAGE}@${DIGEST}"
@@ -221,7 +283,7 @@ jobs:
             exit 1
           fi
 
-          if [[ "$REF" == "refs/heads/main" && "$SKIP_SCAN" != "true" ]]; then
+          if [[ "$REF" == "refs/heads/main" ]]; then
             docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
             latest="$(docker buildx imagetools inspect "${IMAGE}:latest" --format '{{json .Manifest.Digest}}' | tr -d '"')"
             if [[ "$latest" != "$DIGEST" ]]; then
