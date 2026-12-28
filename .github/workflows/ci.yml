@@ -59,7 +59,7 @@ jobs:
       - name: Validate Renovate config
         env:
           # renovate-image: tracked by the dedicated regex manager in .github/renovate.json
-          RENOVATEBOT_VERSION: '45.54.5@sha256:892ffff476897ed2be801075112ee9347e46a230eccdbb29c41028f795c45697'
+          RENOVATEBOT_VERSION: '45.57.0@sha256:bd340e80c21aa82141ee3d6c5514ab161cb373caa92e38dde32cf4268a26a392'
         run: |
           set -euo pipefail
           docker run --rm \
