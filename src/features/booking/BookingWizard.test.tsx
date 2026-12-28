@@ -57,6 +57,10 @@ function renderWizard(props: Parameters<typeof BookingWizard>[0] = {}) {
 
 describe('BookingWizard', () => {
   beforeEach(() => {
+    // Pin system clock to 08:00 America/New_York so the 10:00 AM slot is always in the future.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-28T13:00:00Z'));
+
     vi.spyOn(shopApi, 'getShopInfo').mockResolvedValue(MOCK_SHOP);
     vi.spyOn(catalogApi, 'listServices').mockResolvedValue(MOCK_SERVICES);
     vi.spyOn(barbersApi, 'listPublic').mockResolvedValue([{ id: 1, name: 'Alex the Barber' }]);
@@ -64,6 +68,7 @@ describe('BookingWizard', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
