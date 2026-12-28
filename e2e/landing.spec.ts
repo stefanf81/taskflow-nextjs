@@ -114,6 +114,9 @@ test.describe('TaskFlow Next.js Landing, Security & Accessibility', () => {
   test('completes full 4-step guest booking with 428 email challenge and pending receipt modal', async ({
     page,
   }) => {
+    // Pin browser clock to 08:00 America/New_York so the 10:00 AM slot is always in the future.
+    await page.clock.setFixedTime(new Date('2026-12-28T13:00:00Z'));
+
     let attempts = 0;
     const seenKeys: Array<string | null> = [];
 
