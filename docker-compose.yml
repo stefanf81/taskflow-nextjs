@@ -96,7 +96,7 @@ services:
 
   backend:
     profiles: ['full-stack']
-    image: ${TASKFLOW_BACKEND_IMAGE:-ghcr.io/stefanf81/taskflow-backend:latest}
+    image: ${TASKFLOW_BACKEND_IMAGE:-ghcr.io/stefanf81/taskflow-backend:latest@sha256:7d932bc50e720f7c21826e8b0e40fbf3227d7769634834ac1e30dfe7ffb7c865}
     ports:
       - '127.0.0.1:8080:8080'
     environment:
