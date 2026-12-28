@@ -129,6 +129,12 @@ jobs:
           push: true
           no-cache: true
           tags: ${{ needs.resolve.outputs.image }}:${{ needs.resolve.outputs.image_tag }}-scan
+          labels: |
+            org.opencontainers.image.title=TaskFlow Next.js Frontend
+            org.opencontainers.image.description=Standalone Next.js App Router frontend for TaskFlow
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.resolve.outputs.image_tag }}
           provenance: true
           sbom: true
 
@@ -200,10 +206,12 @@ jobs:
           AMD64_DIGEST: ${{ steps.arch.outputs.amd64 }}
         run: |
           set -euo pipefail
-          cid="$(docker run -d --read-only --tmpfs /tmp -p 127.0.0.1:3000:3000 -e SITE_URL=https://smoke.example.test "${IMAGE}@${AMD64_DIGEST}")"
+          cid="$(docker run -d --init --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 100 -p 127.0.0.1:3000:3000 -e SITE_URL=https://smoke.example.test "${IMAGE}@${AMD64_DIGEST}")"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:3000/robots.txt | grep -q 'https://smoke.example.test/sitemap.xml'; then
+            if curl -fsS http://127.0.0.1:3000/api/health | grep -q '"status":"ok"'; then
+              curl -fsS http://127.0.0.1:3000/robots.txt | grep -q 'https://smoke.example.test/sitemap.xml'
+              curl -fsS -o /dev/null http://127.0.0.1:3000/
               exit 0
             fi
             sleep 1

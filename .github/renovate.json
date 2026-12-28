@@ -70,8 +70,8 @@
       "enabled": false
     },
     {
-      "description": "Pin all GitHub Actions to full commit SHAs",
-      "matchManagers": ["github-actions"],
+      "description": "Pin all GitHub Actions and Docker base images to immutable digests",
+      "matchManagers": ["github-actions", "dockerfile", "docker-compose"],
       "pinDigests": true
     },
     {

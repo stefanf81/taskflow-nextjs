@@ -24,7 +24,7 @@ Standalone Next.js App Router frontend for the [TaskFlow](https://github.com/ste
 ## Quick Start (Local Development)
 
 1. Start the Spring Boot backend (default `http://127.0.0.1:8080`), e.g. `./gradlew bootRun` in `taskflow-enterprise`.
-2. Copy `.env.example` to `.env.local` if you need to override `BACKEND_URL`, `NEXT_PUBLIC_SITE_URL`, or `TRUST_PROXY`.
+2. Copy `.env.example` to `.env.local` if you need to override `BACKEND_URL`, `SITE_URL`, or `TRUST_PROXY`.
 3. Install dependencies and start the dev server:
    ```bash
    npm ci

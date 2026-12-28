@@ -4,21 +4,31 @@ services:
       context: .
       target: local
     image: taskflow-nextjs:local
+    init: true
     ports:
       - '127.0.0.1:${FRONTEND_PORT:-3000}:3000'
     environment:
       BACKEND_URL: ${BACKEND_URL:-http://host.docker.internal:8080}
-      NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
+      SITE_URL: ${SITE_URL:-${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}}
       TRUST_PROXY: ${TRUST_PROXY:-false}
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 100
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+      - frontend
     restart: unless-stopped
 
   # Optional self-contained backend stack (`BACKEND_URL=http://backend:8080 docker compose --profile full-stack up`)
@@ -26,11 +36,25 @@ services:
   # persistent 3072-bit RSA keys, HTTPS-only cookies). Never reuse these defaults in production.
   postgres:
     profiles: ['full-stack']
-    image: postgres:19.0-alpine
+    image: postgres:19.0-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-taskflow}
       POSTGRES_USER: ${POSTGRES_USER:-taskflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-taskflow-dev-password}
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 200
+    mem_limit: 512m
+    networks:
+      - backend-internal
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-taskflow} -d ${POSTGRES_DB:-taskflow}']
       interval: 5s
@@ -39,10 +63,33 @@ services:
 
   redis:
     profiles: ['full-stack']
-    image: redis:8.12.2-alpine
-    command: ['redis-server', '--requirepass', '${REDIS_PASSWORD:-taskflow-dev-redis}']
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    user: '999:999'
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-taskflow-dev-redis}
+    command:
+      [
+        'redis-server',
+        '--save',
+        '',
+        '--appendonly',
+        'no',
+        '--requirepass',
+        '${REDIS_PASSWORD:-taskflow-dev-redis}',
+      ]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+    mem_limit: 256m
+    networks:
+      - backend-internal
     healthcheck:
-      test: ['CMD', 'redis-cli', '-a', '${REDIS_PASSWORD:-taskflow-dev-redis}', 'ping']
+      test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 3s
       retries: 10
@@ -65,8 +112,22 @@ services:
       APP_REQUIRE_NOTIFICATION_DELIVERY: ${APP_REQUIRE_NOTIFICATION_DELIVERY:-false}
       APP_RSA_REQUIRE_PERSISTENT_KEYS: ${APP_RSA_REQUIRE_PERSISTENT_KEYS:-false}
       APP_COOKIE_SECURE: ${APP_COOKIE_SECURE:-false}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    networks:
+      - frontend
+      - backend-internal
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+networks:
+  frontend:
+  backend-internal:
+    internal: true

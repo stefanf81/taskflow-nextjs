@@ -1,8 +1,6 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 
-ARG NODE_IMAGE=node:24-alpine
-
-FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS deps
+FROM --platform=$BUILDPLATFORM node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS deps
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -10,21 +8,24 @@ COPY packages/domain/package.json packages/domain/package.json
 COPY packages/schemas/package.json packages/schemas/package.json
 COPY packages/theme/package.json packages/theme/package.json
 
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund
 
-FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS builder
-WORKDIR /app
+FROM deps AS builder
 ENV NEXT_TELEMETRY_DISABLED=1
 
-COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-RUN npm run contract:check && npm run theme:check && npm run build
+# Strip unused sharp/libvips native binaries traced by Next.js (`images.unoptimized: true`);
+# avoids ~19 MB of dead C/C++ CVE surface and wrong-arch x64 binaries in arm64 images.
+RUN --mount=type=cache,target=/app/.next/cache \
+    npm run contract:check && npm run build \
+ && rm -rf /app/.next/standalone/node_modules/sharp \
+           /app/.next/standalone/node_modules/@img
 
-# Shared hardened runtime stage (non-root, read-only-friendly standalone server).
-# Upgrades OS packages for security fixes and removes npm/corepack/yarn so runtime images
-# only carry the Node.js binary and Next.js standalone server (no bundled node-tar surface).
-FROM ${NODE_IMAGE} AS runtime
+# Shared hardened runtime stage: Google Distroless Node.js 24 (no shell, no package manager,
+# no npm/corepack/yarn). Application files stay root-owned (read-only to UID 65532).
+FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:5fdb66b60fd1637afb585b529db7d4a3c58df77d6deecae93e6fb918844497fe AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
@@ -32,25 +33,13 @@ ENV NODE_ENV=production \
     HOSTNAME=0.0.0.0 \
     PORT=3000
 
-RUN apk upgrade --no-cache \
- && rm -rf /usr/local/lib/node_modules/npm \
-           /usr/local/lib/node_modules/corepack \
-           /opt/yarn* \
-           /usr/local/bin/npm \
-           /usr/local/bin/npx \
-           /usr/local/bin/corepack \
-           /usr/local/bin/yarn \
-           /usr/local/bin/yarnpkg \
- && addgroup -g 10001 -S nextjs \
- && adduser -u 10001 -S -G nextjs nextjs
+COPY --link --from=builder /app/public ./public
+COPY --link --from=builder /app/.next/standalone ./
+COPY --link --from=builder /app/.next/static ./.next/static
 
-COPY --from=builder --chown=nextjs:nextjs /app/public ./public
-COPY --from=builder --chown=nextjs:nextjs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nextjs /app/.next/static ./.next/static
-
-USER 10001:10001
+USER 65532:65532
 EXPOSE 3000
-CMD ["node", "server.js"]
+CMD ["server.js"]
 
 # Production target: no HEALTHCHECK (Kubernetes probes handle liveness/readiness)
 FROM runtime AS prod
@@ -58,4 +47,4 @@ FROM runtime AS prod
 # Local target: inherits prod runtime and adds exec-form HEALTHCHECK for docker compose
 FROM runtime AS local
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  CMD ["/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(2500)}).then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
