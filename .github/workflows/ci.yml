@@ -76,6 +76,38 @@ jobs:
       contents: read
       security-events: write
 
+  contracts:
+    name: Verify Upstream Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Verify vendored contracts against pinned upstream commit
+        run: |
+          set -euo pipefail
+          commit="$(tr -d '[:space:]' < contracts/UPSTREAM_COMMIT)"
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::contracts/UPSTREAM_COMMIT must be a 40-char git SHA"
+            exit 1
+          fi
+          upstream="${RUNNER_TEMP}/upstream-contracts"
+          rm -rf "$upstream"
+          mkdir -p "$upstream"
+          git -C "$upstream" init -q
+          git -C "$upstream" remote add origin https://github.com/stefanf81/taskflow-enterprise.git
+          git -C "$upstream" fetch -q --depth 1 origin "$commit"
+          git -C "$upstream" checkout -q --detach FETCH_HEAD
+          TASKFLOW_UPSTREAM_DIR="$upstream" node scripts/sync-contracts.mjs --check
+
   quality:
     name: Contracts, Lint, Unit Tests & Build
     runs-on: ubuntu-latest
@@ -95,26 +127,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Read pinned upstream contract commit
-        id: upstream
-        run: echo "commit=$(cat contracts/UPSTREAM_COMMIT | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout pinned upstream contract commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: stefanf81/taskflow-enterprise
-          ref: ${{ steps.upstream.outputs.commit }}
-          path: .upstream-contracts
-          persist-credentials: false
-
-      - name: Verify vendored contracts against pinned upstream commit
-        env:
-          TASKFLOW_UPSTREAM_DIR: ${{ github.workspace }}/.upstream-contracts
+      - name: Verify vendored contracts
         run: npm run contract:check
-
-      - name: Remove upstream contract checkout
-        if: ${{ !cancelled() }}
-        run: rm -rf .upstream-contracts
 
       - name: Lint, theme contrast & typecheck
         run: npm run lint
