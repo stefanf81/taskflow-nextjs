@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 file digests in contracts/CHECKSUMS.json next to api/auth/tokens filenames"
+paths = [
+  '''^contracts/CHECKSUMS\.json$''',
+]
