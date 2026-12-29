@@ -14,7 +14,13 @@ export function readCookie(name: string): string | null {
   for (const raw of document.cookie.split(';')) {
     const part = raw.trim();
     if (part.startsWith(prefix) && part.length > prefix.length) {
-      return decodeURIComponent(part.slice(prefix.length));
+      const value = part.slice(prefix.length);
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        // A malformed percent escape in a cookie must not crash auth bootstrap or API calls.
+        return value;
+      }
     }
   }
   return null;

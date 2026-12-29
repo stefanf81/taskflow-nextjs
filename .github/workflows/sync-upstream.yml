@@ -106,6 +106,10 @@ jobs:
 
           cat "${RUNNER_TEMP}/sync-report.md" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Install dependencies
+        if: steps.check.outputs.contracts_changed == 'true'
+        run: npm ci
+
       - name: Sync vendored contracts and regenerate theme
         if: steps.check.outputs.contracts_changed == 'true'
         env:
@@ -142,8 +146,10 @@ jobs:
           git commit -m "chore(sync): update vendored contracts to taskflow-enterprise@${NEW_SHA:0:8}"
 
           auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          remote_sha="$(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            ls-remote origin "refs/heads/${branch}" | cut -f1)"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
-            push --force-with-lease origin "HEAD:refs/heads/${branch}"
+            push --force-with-lease="refs/heads/${branch}:${remote_sha}" origin "HEAD:refs/heads/${branch}"
 
           title="chore(sync): upstream taskflow-enterprise@${NEW_SHA:0:8}"
           existing="$(gh pr list --repo "$REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')"

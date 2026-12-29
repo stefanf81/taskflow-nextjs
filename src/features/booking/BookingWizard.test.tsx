@@ -2,7 +2,7 @@ import { createRef } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appointmentsApi, barbersApi, catalogApi, reviewsApi, shopApi } from '@/lib/api/endpoints';
-import { ApiError } from '@/lib/api/validation';
+import { ApiError, RequestValidationError } from '@/lib/api/validation';
 import { AuthProvider } from '@/lib/auth/auth-context';
 import { PublicRatingsProvider } from '@/lib/shop/public-ratings-context';
 import { ShopClockProvider } from '@/lib/shop/shop-context';
@@ -282,5 +282,68 @@ describe('BookingWizard', () => {
       expect(screen.getByRole('heading', { name: /3\. Select Date & Time/i })).toBeInTheDocument(),
     );
     expect(busySpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('treats local request validation failures as definite rejections, not ambiguous retries', async () => {
+    vi.spyOn(appointmentsApi, 'getBusySlots').mockResolvedValue([]);
+    const createSpy = vi
+      .spyOn(appointmentsApi, 'createAppointment')
+      .mockRejectedValueOnce(
+        new RequestValidationError(
+          'Customer phone must not exceed 50 characters',
+          'customerPhone',
+          new Error('invalid phone'),
+        ),
+      )
+      .mockResolvedValueOnce({
+        id: 56,
+        publicId: 'TF-0056',
+        customerName: 'Alex Morgan',
+        customerEmail: 'alex@example.com',
+        customerPhone: '555-0222',
+        barberName: 'Alex the Barber',
+        bookingDate: '2026-12-28',
+        bookingTime: '10:00',
+        serviceType: 'Classic Haircut',
+        status: 'PENDING',
+        createdAt: '2026-12-27T12:00:00Z',
+        updatedAt: '2026-12-27T12:00:00Z',
+      });
+
+    renderWizard();
+    await waitFor(() => expect(screen.getByText('Classic Haircut')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Classic Haircut/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Stylist/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Date & Time/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '10:00 AM' })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '10:00 AM' }));
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Details/i }));
+
+    fireEvent.change(screen.getByLabelText('Full Name'), { target: { value: 'Alex Morgan' } });
+    fireEvent.change(screen.getByLabelText('Email Address'), {
+      target: { value: 'alex@example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '555-0111' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /Request Booking/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Customer phone must not exceed 50 characters/i)).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole('button', { name: /Retry Booking/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/without creating a duplicate appointment/i)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '555-0222' } });
+    fireEvent.click(screen.getByRole('button', { name: /Request Booking/i }));
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(2));
+    expect(createSpy.mock.calls[1]?.[0].customerPhone).toBe('555-0222');
+    expect(createSpy.mock.calls[1]?.[1]).not.toBe(createSpy.mock.calls[0]?.[1]);
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { name: /Booking Request Received/i }),
+      ).toBeInTheDocument(),
+    );
   });
 });

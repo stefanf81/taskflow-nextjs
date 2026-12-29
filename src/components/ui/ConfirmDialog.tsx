@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef } from 'react';
+import { useCallback, useRef } from 'react';
 import { Button } from './Button';
 import { Icon } from './Icon';
 import { xIcon } from './icons/x';
@@ -28,7 +28,10 @@ export function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(dialogRef, onCancel);
+  const requestCancel = useCallback(() => {
+    if (!busy) onCancel();
+  }, [busy, onCancel]);
+  useDialogFocus(dialogRef, requestCancel);
 
   return (
     <div
@@ -38,7 +41,7 @@ export function ConfirmDialog({
       aria-labelledby="confirm-dialog-title"
       aria-describedby="confirm-dialog-description"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onCancel();
+        if (e.target === e.currentTarget) requestCancel();
       }}
     >
       <div
@@ -51,7 +54,7 @@ export function ConfirmDialog({
           className="modal-close"
           aria-label="Close confirmation dialog"
           disabled={busy}
-          onClick={onCancel}
+          onClick={requestCancel}
         >
           <Icon icon={xIcon} className="size-4" />
         </button>
@@ -66,7 +69,7 @@ export function ConfirmDialog({
         </div>
 
         <div className="flex items-center justify-end gap-3 pt-2 border-t border-white/10">
-          <Button variant="secondary" size="sm" onClick={onCancel} disabled={busy}>
+          <Button variant="secondary" size="sm" onClick={requestCancel} disabled={busy}>
             {cancelLabel}
           </Button>
           <Button variant={confirmVariant} size="sm" onClick={onConfirm} disabled={busy}>

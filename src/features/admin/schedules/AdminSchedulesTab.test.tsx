@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { barbersApi, shopApi } from '@/lib/api/endpoints';
 import { ShopClockProvider } from '@/lib/shop/shop-context';
@@ -110,5 +110,48 @@ describe('AdminSchedulesTab', () => {
     );
     // Alex's stale PTO must NOT remain visible while viewing Sara
     expect(screen.queryByText('Alex PTO')).not.toBeInTheDocument();
+  });
+
+  it('does not discard an in-flight schedule load when the active barber is clicked again', async () => {
+    let resolveSchedule!: (value: Awaited<ReturnType<typeof barbersApi.getSchedule>>) => void;
+    let resolveTimeOff!: (value: Awaited<ReturnType<typeof barbersApi.listTimeOff>>) => void;
+    vi.spyOn(barbersApi, 'getSchedule').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSchedule = resolve;
+        }),
+    );
+    vi.spyOn(barbersApi, 'listTimeOff').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveTimeOff = resolve;
+        }),
+    );
+
+    render(
+      <FlashProvider>
+        <ShopClockProvider>
+          <AdminSchedulesTab />
+        </ShopClockProvider>
+      </FlashProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Alex the Barber' })).toBeInTheDocument(),
+    );
+    await waitFor(() => expect(screen.getByText('Loading barber schedule…')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Alex the Barber' }));
+
+    await act(async () => {
+      resolveSchedule({
+        revision: 'rev-1',
+        days: [{ dayOfWeek: 1, opens: '09:00', closes: '17:00' }],
+      });
+      resolveTimeOff([]);
+    });
+
+    await waitFor(() => expect(screen.getByText('Weekly Working Hours')).toBeInTheDocument());
+    expect(screen.queryByText('Loading barber schedule…')).not.toBeInTheDocument();
   });
 });

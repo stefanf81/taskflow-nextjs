@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '@/lib/auth/auth-context';
 import { ReceiptModal } from '@/features/booking/ReceiptModal';
 import { AuthModal } from '@/features/landing/AuthModal';
+import { ConfirmDialog } from './ConfirmDialog';
 
 function ModalHost({ kind }: { kind: 'auth' | 'receipt' }) {
   const [open, setOpen] = useState(false);
@@ -66,5 +67,21 @@ describe('Accessible modal focus management (M10)', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it('does not dismiss a busy ConfirmDialog with Escape', () => {
+    const onCancel = vi.fn();
+    render(
+      <ConfirmDialog
+        title="Delete product"
+        description="This cannot be undone."
+        busy
+        onConfirm={vi.fn()}
+        onCancel={onCancel}
+      />,
+    );
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onCancel).not.toHaveBeenCalled();
   });
 });

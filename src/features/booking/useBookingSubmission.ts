@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppointmentCreateRequest, AppointmentItem } from '@/types/api';
 import { appointmentsApi } from '@/lib/api/endpoints';
 import { SessionChangedError, sessionCoordinator } from '@/lib/api/http-client';
-import { ApiError, extractApiError } from '@/lib/api/validation';
+import { ApiError, RequestValidationError, extractApiError } from '@/lib/api/validation';
 
 /** HTTP statuses that leave open whether the server already committed the booking. */
 const AMBIGUOUS_STATUSES = new Set([0, 502, 504]);
@@ -139,6 +139,19 @@ export function useBookingSubmission(onBooked?: (appointment: AppointmentItem) =
         return { ok: true };
       } catch (err) {
         if (err instanceof SessionChangedError) {
+          return { ok: false };
+        }
+
+        if (err instanceof RequestValidationError) {
+          // Client-side validation failed before any request was sent: this is a definite
+          // rejection, never an ambiguous network failure. Clear the attempt key so a corrected
+          // submission gets a fresh one.
+          attemptRef.current = null;
+          setUnconfirmedAttempt(null);
+          setUnconfirmedWarning(null);
+          setErrorMessage(
+            extractApiError(err, 'Could not complete your booking. Please try again.'),
+          );
           return { ok: false };
         }
 

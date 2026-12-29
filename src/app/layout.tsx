@@ -2,12 +2,8 @@ import type { Metadata, Viewport } from 'next';
 import { headers } from 'next/headers';
 import type { ReactNode } from 'react';
 import { AppProviders } from '@/components/providers';
+import { getSiteUrl } from '@/lib/site-url';
 import './globals.css';
-
-function getSiteUrl(): string {
-  const raw = process.env.SITE_URL?.trim() || process.env.NEXT_PUBLIC_SITE_URL?.trim();
-  return (raw || 'https://taskflow.local').replace(/\/+$/, '');
-}
 
 export async function generateMetadata(): Promise<Metadata> {
   return {

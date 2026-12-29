@@ -194,6 +194,9 @@ export function useScheduleEditor({
   }, [selectedBarberId, loadBarberDetails]);
 
   const selectBarber = useCallback((id: number) => {
+    // Clicking the already-selected barber must not invalidate its in-flight details load:
+    // React would bail out of the identical state update and never start a replacement request.
+    if (selectedBarberIdRef.current === id) return;
     selectedBarberIdRef.current = id;
     detailsGenerationRef.current += 1;
     setSelectedBarberIdState(id);
